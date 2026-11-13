@@ -16,6 +16,10 @@ contextBridge.exposeInMainWorld('gmailClaude', {
     }),
   stop: () => ipcRenderer.send('claude-stop'),
   onEvent: (cb) => { if (typeof cb === 'function') claudeListeners.add(cb); },
+  // Recovery: ask main for runs still in flight (or finishing) after a quit/crash,
+  // so the widget can reattach and resume reporting. Resolves to
+  // [{ runId, sessionId, status }].
+  activeRuns: () => ipcRenderer.invoke('claude-active-runs'),
 });
 
 // --- Dark email bodies: run Dark Reader in the page's main world ---

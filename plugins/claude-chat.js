@@ -160,6 +160,50 @@
     .foot button { border:none; border-radius:10px; padding:0 14px; font-size:13px; font-weight:600; cursor:pointer; }
     .send { background:#3b82f6; color:#fff; } .send:hover { background:#2f6fd6; }
     .stop { background:#ef4444; color:#fff; } .stop:hover { background:#d63d3d; }
+
+    /* rich (markdown) rendering inside assistant bubbles */
+    .msg.rich { white-space: normal; }
+    .msg.rich strong { font-weight:700; color:#fff; }
+    .msg.rich em { font-style:italic; }
+    .msg.rich code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#17181b; padding:1px 5px; border-radius:5px; font-size:12px; }
+    .msg.rich pre { background:#17181b; padding:8px 10px; border-radius:8px; overflow:auto; margin:6px 0; }
+    .msg.rich pre code { background:none; padding:0; }
+    .msg.rich a { color:#8ab4f8; text-decoration:none; } .msg.rich a:hover { text-decoration:underline; }
+    .msg.rich ul { margin:4px 0; padding-left:18px; } .msg.rich li { margin:2px 0; }
+    .msg.rich h1,.msg.rich h2,.msg.rich h3 { font-size:13px; font-weight:700; margin:6px 0 2px; color:#fff; }
+    .msg.rich p { margin:4px 0; } .msg.rich p:first-child { margin-top:0; } .msg.rich p:last-child { margin-bottom:0; }
+    .badge { display:inline-flex; align-items:center; gap:4px; padding:1px 7px; border-radius:999px; font-size:11px; font-weight:600; vertical-align:middle; }
+    .badge.ok { background:#14321f; color:#4ade80; } .badge.warn { background:#3a2e12; color:#fbbf24; }
+    .badge.err { background:#3a1e1e; color:#f87171; } .badge.info { background:#1e2a3a; color:#60a5fa; }
+
+    /* collapsed "Thinking" accordion for non-actionable steps */
+    .think { align-self:stretch; background:#1b1c1f; border:1px solid #2f3134; border-radius:10px; overflow:hidden; }
+    .think .th { display:flex; align-items:center; gap:8px; padding:7px 10px; cursor:pointer; font-size:12px; color:#9aa0a6; user-select:none; }
+    .think .th:hover { background:#232427; }
+    .think .th .sp { width:7px; height:7px; border-radius:50%; background:#f59e0b; animation:pulse 1s infinite; flex:none; }
+    .think.done .th .sp { background:#5f6368; animation:none; }
+    .think .th .cz { margin-left:auto; transition:transform .15s ease; font-size:10px; color:#80868b; }
+    .think.open .th .cz { transform:rotate(90deg); }
+    .think .tb { display:none; padding:2px 12px 8px 28px; border-top:1px solid #2f3134; }
+    .think.open .tb { display:block; }
+    .think .ti { font-size:11px; color:#80868b; padding:3px 0; font-style:italic; }
+
+    /* HITL decision card — Claude-Code-style question/answer */
+    .decision { align-self:stretch; background:#1a2436; border:1px solid #2f4468; border-radius:12px; padding:12px; display:flex; flex-direction:column; gap:12px; }
+    .decision .dblk { display:flex; flex-direction:column; gap:8px; }
+    .decision .dh { font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:#7f9bc9; }
+    .decision .dq { font-size:13px; font-weight:600; color:#e8eaed; }
+    .decision .dopts { display:flex; flex-direction:column; gap:6px; }
+    .decision .dopt { text-align:left; background:#202b40; border:1px solid #33446b; color:#e8eaed; border-radius:9px; padding:8px 10px; cursor:pointer; font-size:12px; }
+    .decision .dopt:hover { background:#263455; border-color:#4a69a8; }
+    .decision .dopt .ol { font-weight:600; } .decision .dopt .od { color:#9aa0a6; font-size:11px; margin-top:2px; }
+    .decision.answered .dopt { opacity:.45; cursor:default; pointer-events:none; }
+    .decision.answered .dopt.chosen { opacity:1; border-color:#4ade80; background:#1c3326; }
+    .decision .dother { display:flex; gap:6px; }
+    .decision .dother input { flex:1; background:#202b40; border:1px solid #33446b; color:#e8eaed; border-radius:8px; padding:7px 9px; font-size:12px; outline:none; }
+    .decision .dother input:focus { border-color:#4a69a8; }
+    .decision .dother button { background:#3b82f6; color:#fff; border:none; border-radius:8px; padding:0 12px; font-size:12px; font-weight:600; cursor:pointer; }
+    .decision.answered .dother { display:none; }
   </style>
 
   <button class="fab" title="Prime Agent · Claude Code">
@@ -244,23 +288,169 @@
     sendBtn.classList.toggle('hidden', running);
   }
 
+  /* ------------------------------------------------- safe markdown render --- */
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  // Status words at the start of a line become colored badges with an icon.
+  var BADGE = [
+    [/^(done|completed?|complete|success|shipped|fixed|verified)\b/i, 'ok', '✅'],
+    [/^(blocked|failed|error|cannot|can['’]t)\b/i, 'err', '⛔'],
+    [/^(warning|caution|pending|waiting|heads up|note)\b/i, 'warn', '⚠️'],
+  ];
+  function badgeLine(line) {
+    for (var i = 0; i < BADGE.length; i++) {
+      var m = line.match(BADGE[i][0]);
+      if (m) return '<span class="badge ' + BADGE[i][1] + '">' + BADGE[i][2] + ' ' + esc(m[0]) + '</span>' + esc(line.slice(m[0].length));
+    }
+    return esc(line);
+  }
+  // Inline spans on already-escaped text: code, bold, italic, links.
+  function inline(s) {
+    s = s.replace(/`([^`]+)`/g, function (_, c) { return '<code>' + c + '</code>'; });
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<em>$2</em>').replace(/(^|[\s(])_([^_\n]+)_/g, '$1<em>$2</em>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_, t, u) {
+      return '<a href="' + u.replace(/"/g, '%22') + '" target="_blank" rel="noopener">' + t + '</a>';
+    });
+    return s;
+  }
+  // Convert a plain/markdown reply into CSP-safe HTML (escaped first, whitelist only).
+  function mdHTML(raw) {
+    var text = String(raw == null ? '' : raw).replace(/\r\n/g, '\n');
+    var codes = [];
+    text = text.replace(/```[\s\S]*?```/g, function (blk) {
+      var body = blk.replace(/^```[^\n]*\n?/, '').replace(/```$/, '');
+      codes.push('<pre><code>' + esc(body) + '</code></pre>');
+      return '\u0000' + (codes.length - 1) + '\u0000';
+    });
+    var lines = text.split('\n'), out = [], list = null, para = [];
+    function flushPara() { if (para.length) { out.push('<p>' + para.join('<br>') + '</p>'); para = []; } }
+    function flushList() { if (list) { out.push('<ul>' + list.join('') + '</ul>'); list = null; } }
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      var ph = ln.match(/^\u0000(\d+)\u0000$/);
+      if (ph) { flushPara(); flushList(); out.push(codes[+ph[1]]); continue; }
+      var h = ln.match(/^(#{1,3})\s+(.*)$/);
+      var bul = ln.match(/^\s*[-*•]\s+(.*)$/);
+      if (h) { flushPara(); flushList(); out.push('<h3>' + inline(esc(h[2])) + '</h3>'); }
+      else if (bul) { flushPara(); if (!list) list = []; list.push('<li>' + inline(badgeLine(bul[1])) + '</li>'); }
+      else if (!ln.trim()) { flushPara(); flushList(); }
+      else { flushList(); para.push(inline(badgeLine(ln))); }
+    }
+    flushPara(); flushList();
+    return out.join('');
+  }
+
   function addBubble(cls, text) {
     var d = document.createElement('div');
-    d.className = 'msg ' + cls;
-    d.textContent = text;
+    if (cls === 'assistant' || cls === 'err') {
+      d.className = 'msg ' + cls + ' rich';
+      d.innerHTML = mdHTML(text);
+    } else {
+      d.className = 'msg ' + cls;
+      d.textContent = text;
+    }
     logEl.appendChild(d);
     logEl.scrollTop = logEl.scrollHeight;
     return d;
   }
-  // Add to the view AND persist to the active session (tool chatter isn't saved).
-  function addMsg(cls, text) {
-    addBubble(cls, text);
+  // Add to the view AND persist to the given session (defaults to active).
+  // A real message closes any open "Thinking" group; tool chatter isn't saved.
+  function addMsg(cls, text, sess) {
+    var s = sess || active();
+    if (cls !== 'tool') closeThinking();
+    if (s.id === activeId) addBubble(cls, text);
     if (cls !== 'tool') {
-      var s = active();
       s.messages.push({ cls: cls, text: text });
       if (s.title === 'New chat' && cls === 'user') s.title = text.slice(0, 48);
       touch(s);
     }
+  }
+
+  /* --------------------------------------------- "Thinking" accordion --- */
+  // Consecutive non-actionable steps (tool calls, reasoning) collapse into one
+  // accordion, collapsed by default, with a live step count + spinner. A real
+  // reply (or a decision) closes the group via closeThinking().
+  var thinkEl = null, thinkCount = 0;
+  function thinkStep(label) {
+    if (!thinkEl) {
+      thinkCount = 0;
+      thinkEl = document.createElement('div');
+      thinkEl.className = 'think';
+      thinkEl.innerHTML = '<div class="th"><span class="sp"></span><span class="tl">Thinking…</span>'
+        + '<span class="cz">▶</span></div><div class="tb"></div>';
+      thinkEl.querySelector('.th').addEventListener('click', function () { thinkEl.classList.toggle('open'); });
+      logEl.appendChild(thinkEl);
+    }
+    var row = document.createElement('div'); row.className = 'ti'; row.textContent = label;
+    thinkEl.querySelector('.tb').appendChild(row);
+    thinkCount++;
+    thinkEl.querySelector('.tl').textContent = 'Thinking · ' + thinkCount + ' step' + (thinkCount > 1 ? 's' : '');
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  function closeThinking() {
+    if (!thinkEl) return;
+    thinkEl.classList.add('done');
+    thinkEl.querySelector('.tl').textContent = 'Thought · ' + thinkCount + ' step' + (thinkCount > 1 ? 's' : '');
+    thinkEl = null;
+  }
+  function toolLabel(b) {
+    var n = b.name || 'tool', inp = b.input || {};
+    if (inp.file_path) return n + ' · ' + String(inp.file_path).split('/').pop();
+    if (inp.command) return n + ' · ' + String(inp.command).split(/\s+/)[0];
+    if (inp.pattern) return n + ' · ' + String(inp.pattern).slice(0, 30);
+    if (inp.description) return n + ' · ' + String(inp.description).slice(0, 40);
+    return 'using ' + n + '…';
+  }
+
+  /* ------------------------------------------------- HITL decision card --- */
+  function normalizeQuestions(input) {
+    if (!input) return [];
+    if (Array.isArray(input.questions)) return input.questions;
+    if (input.question) return [{ header: input.header, question: input.question, options: input.options || [], multiSelect: !!input.multiSelect }];
+    return [];
+  }
+  function renderDecisionCard(dec) {
+    var card = document.createElement('div');
+    card.className = 'decision' + (dec.answered ? ' answered' : '');
+    (dec.questions || []).forEach(function (q) {
+      var blk = document.createElement('div'); blk.className = 'dblk';
+      var h = document.createElement('div'); h.className = 'dh'; h.textContent = q.header || 'Decision'; blk.appendChild(h);
+      var qq = document.createElement('div'); qq.className = 'dq'; qq.textContent = q.question || ''; blk.appendChild(qq);
+      var opts = document.createElement('div'); opts.className = 'dopts';
+      (q.options || []).forEach(function (o) {
+        var b = document.createElement('button'); b.className = 'dopt';
+        if (dec.answered && dec.answer === o.label) b.classList.add('chosen');
+        b.innerHTML = '<div class="ol"></div>' + (o.description ? '<div class="od"></div>' : '');
+        b.querySelector('.ol').textContent = o.label;
+        if (o.description) b.querySelector('.od').textContent = o.description;
+        b.addEventListener('click', function () { answerDecision(card, dec, o.label); });
+        opts.appendChild(b);
+      });
+      blk.appendChild(opts);
+      var other = document.createElement('div'); other.className = 'dother';
+      var inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'Other…';
+      var sbtn = document.createElement('button'); sbtn.textContent = 'Send';
+      function sendOther() { var v = inp.value.trim(); if (v) answerDecision(card, dec, v); }
+      sbtn.addEventListener('click', sendOther);
+      inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); sendOther(); } });
+      other.appendChild(inp); other.appendChild(sbtn); blk.appendChild(other);
+      card.appendChild(blk);
+    });
+    logEl.appendChild(card);
+    logEl.scrollTop = logEl.scrollHeight;
+    return card;
+  }
+  function answerDecision(card, dec, answer) {
+    if (dec.answered) return;
+    dec.answered = true; dec.answer = answer;
+    card.classList.add('answered');
+    var ols = card.querySelectorAll('.dopt .ol');
+    ols.forEach(function (ol) { if (ol.textContent === answer) ol.parentElement.classList.add('chosen'); });
+    touch(active());
+    input.value = answer; submit();     // send the choice as the next (resumed) turn
   }
 
   var TASK_IC = { completed: '✓', in_progress: '⟳', pending: '○', stopped: '■' };
@@ -282,7 +472,11 @@
   // Rebuild the transcript + tasks view from a saved session.
   function renderSession(s) {
     logEl.innerHTML = '';
-    (s.messages || []).forEach(function (m) { addBubble(m.cls, m.text); });
+    thinkEl = null;
+    (s.messages || []).forEach(function (m) {
+      if (m.cls === 'decision' && m.dec) renderDecisionCard(m.dec);
+      else addBubble(m.cls, m.text);
+    });
     renderTasks(s.todos || []);
     titleEl.textContent = s.title || 'Prime Agent';
     setState('idle');
@@ -324,30 +518,47 @@
     input.focus();
   }
 
+  function sessionFor(ev) {
+    var sid = (ev && ev.__sessionId) || activeId;
+    return sessions.filter(function (x) { return x.id === sid; })[0] || active();
+  }
   function handleEvent(ev) {
     if (!ev || !ev.type) return;
-    if (ev.type === 'system') { setState('working'); return; }
+    var s = sessionFor(ev), isActive = (s.id === activeId);
+    if (ev.type === 'system') { if (isActive) setState('working'); return; }
     if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
       ev.message.content.forEach(function (b) {
-        if (b.type === 'text' && b.text && b.text.trim()) addMsg('assistant', b.text.trim());
+        if (b.type === 'text' && b.text && b.text.trim()) addMsg('assistant', b.text.trim(), s);
+        else if (b.type === 'thinking') { if (isActive) thinkStep('reasoning…'); }
         else if (b.type === 'tool_use') {
           if (b.name === 'TodoWrite' && b.input && b.input.todos) {
-            var s = active(); s.todos = b.input.todos; touch(s); renderTasks(s.todos);
-          } else { addBubble('tool', 'using ' + (b.name || 'tool') + '…'); }
+            s.todos = b.input.todos; touch(s); if (isActive) renderTasks(s.todos);
+          } else if (b.name === 'AskUserQuestion') {
+            var dec = { questions: normalizeQuestions(b.input), answered: false, answer: '' };
+            s.messages.push({ cls: 'decision', dec: dec }); touch(s);
+            if (isActive) { closeThinking(); renderDecisionCard(dec); setState('success'); }
+          } else if (isActive) {
+            thinkStep(toolLabel(b));
+          }
         }
       });
       return;
     }
     if (ev.type === 'result') {
+      if (!isActive) return;
       var bad = ev.is_error || (ev.subtype && ev.subtype !== 'success');
       setState(bad ? 'error' : 'success');
-      if (bad && ev.subtype) addMsg('err', 'Stopped: ' + ev.subtype);
+      if (bad && ev.subtype) addMsg('err', 'Stopped: ' + ev.subtype, s);
       return;
     }
-    if (ev.type === 'bridge-error') { addMsg('err', ev.error || 'Bridge error'); markStopped(); setState('error'); return; }
+    if (ev.type === 'bridge-error') {
+      addMsg('err', ev.error || 'Bridge error', s);
+      if (isActive) { markStopped(); setState('error'); }
+      return;
+    }
     if (ev.type === 'turn-closed') {
-      if (running) {
-        if (ev.code) { addMsg('err', 'Claude exited (code ' + ev.code + ')' + (ev.stderr ? ': ' + ev.stderr : '')); markStopped(); setState('error'); }
+      if (isActive && running) {
+        if (ev.code) { addMsg('err', 'Claude exited (code ' + ev.code + ')' + (ev.stderr ? ': ' + ev.stderr : ''), s); markStopped(); setState('error'); }
         else setState('success');
       }
     }
@@ -363,6 +574,20 @@
   }
 
   window.gmailClaude.onEvent(handleEvent);
+
+  // Recovery: if a run was still in flight when the app/browser was last quit,
+  // main.js kept it alive (or captured its finish) and is now re-streaming it.
+  // Surface the working state for the active session; events flow via handleEvent.
+  (function recover() {
+    if (!window.gmailClaude || !window.gmailClaude.activeRuns) return;
+    try {
+      window.gmailClaude.activeRuns().then(function (runs) {
+        if (!runs || !runs.length) return;
+        var mine = runs.filter(function (r) { return r.sessionId === activeId; })[0];
+        if (mine && (mine.status === 'running' || mine.status === 'finishing')) setState('working');
+      }).catch(function () {});
+    } catch (e) {}
+  })();
 
   function submit() {
     var text = input.value.trim();
