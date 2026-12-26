@@ -440,7 +440,7 @@
   var stackOpen = new Set();    // group keys that are fanned out
   var cardSig = '';
   var STACK = get(LS.stack, 'even');   // even = straight offset stack, tilted = fanned / rotated
-  var TILT = [0, -5, 4.5, -8];
+  var TILT = [0, -3, 2.5, -4];
 
   function txt(el) { return el ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : ''; }
   function rowData(r) {
@@ -599,8 +599,8 @@
       c.classList.toggle('gm-top', pos === 0);
       c.style.zIndex = String(n - pos);
       c.style.transform = STACK === 'tilted'
-        ? 'translateY(' + (-p * 5) + 'px) rotate(' + TILT[p] + 'deg) scale(' + (1 - p * 0.02) + ')'
-        : 'translateY(' + (-p * 11) + 'px) scale(' + (1 - p * 0.05) + ')';
+        ? 'translateY(' + (-p * 3) + 'px) rotate(' + TILT[p] + 'deg) scale(' + (1 - p * 0.02) + ')'
+        : 'translateY(' + (-p * 6) + 'px) scale(' + (1 - p * 0.04) + ')';
       c.style.opacity = pos < 3 ? '1' : '0';
       c.style.pointerEvents = pos < 3 ? '' : 'none';
     });

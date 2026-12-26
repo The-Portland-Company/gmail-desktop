@@ -37,7 +37,7 @@
     return s;
   }
   function newSession(makeActive) {
-    var s = { id: uuid(), title: 'New chat', started: false, created: Date.now(), updated: Date.now(), messages: [], todos: [] };
+    var s = { id: uuid(), title: 'New chat', started: false, created: Date.now(), updated: Date.now(), messages: [], todos: [], done: [], blockers: [], blockersDone: [] };
     sessions.unshift(s);
     if (makeActive !== false) { activeId = s.id; setActiveId(activeId); }
     saveSessions();
@@ -52,6 +52,20 @@
   host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
   document.documentElement.appendChild(host);
   var root = host.attachShadow({ mode: 'open' });
+
+  // Keep Dark Reader out of our shadow DOM. It walks shadow roots and injects
+  // adoptedStyleSheets that drew a stray hairline between every bubble. We theme
+  // ourselves, so block its sheets and strip any <style> it adds here.
+  try {
+    Object.defineProperty(root, 'adoptedStyleSheets', {
+      configurable: true, get: function () { return []; }, set: function () {},
+    });
+  } catch (e) {}
+  try {
+    new MutationObserver(function () {
+      root.querySelectorAll('style[class*="darkreader"]').forEach(function (n) { n.remove(); });
+    }).observe(root, { childList: true });
+  } catch (e) {}
 
   root.innerHTML = `
   <style>
@@ -204,6 +218,12 @@
     .decision .dother input:focus { border-color:#4a69a8; }
     .decision .dother button { background:#3b82f6; color:#fff; border:none; border-radius:8px; padding:0 12px; font-size:12px; font-weight:600; cursor:pointer; }
     .decision.answered .dother { display:none; }
+    /* prose-question card: a reply box per ask + one send button */
+    .qcard .dother input { width:100%; }
+    .qcard .qfoot { display:flex; justify-content:flex-end; }
+    .qcard .qsend { background:#3b82f6; color:#fff; border:none; border-radius:9px; padding:8px 14px; font-size:12px; font-weight:600; cursor:pointer; }
+    .qcard .qsend:hover { background:#2f6fd6; }
+    .qcard.answered .qfoot, .qcard.answered .dother { display:none; }
   </style>
 
   <button class="fab" title="Prime Agent · Claude Code">
@@ -396,6 +416,158 @@
     thinkEl.querySelector('.tl').textContent = 'Thought · ' + thinkCount + ' step' + (thinkCount > 1 ? 's' : '');
     thinkEl = null;
   }
+  // Promote the turn's last narration line to a persisted summary bubble (which
+  // also closes the Thinking accordion); harvest completed items into the session
+  // log and surface any questions/flags as an interactive card; else just close.
+  function flushSummary(s, isActive) {
+    if (s && s._pending) {
+      var txt = s._pending; s._pending = '';
+      addMsg('assistant', txt, s);
+      harvestDone(s, txt);
+      harvestBlockers(s, txt);
+      var qs = extractQuestions(txt);
+      if (qs.length) {
+        var qc = { cls: 'qcard', questions: qs.map(function (q) { return { q: q, answer: '' }; }), answered: false };
+        s.messages.push(qc); touch(s);
+        if (isActive) { closeThinking(); renderQuestionCard(s, qc); setState('success'); }
+      }
+      agentUpdated();
+    } else if (isActive) closeThinking();
+  }
+
+  // Pull "done/completed/fixed/verified" lines (and ✅ lines) into the session log.
+  function harvestDone(s, text) {
+    s.done = s.done || [];
+    String(text).split('\n').forEach(function (ln) {
+      var t = ln.trim().replace(/^[-*•]\s+/, '').replace(/^\d+\.\s+/, '');
+      var body = t.replace(/^✅\s*/, '');
+      if ((/^✅/.test(t) || BADGE[0][0].test(body)) && body) {
+        body = body.replace(/\*\*/g, '').trim();
+        if (body.length > 2 && body.length < 180 && s.done.indexOf(body) < 0) s.done.push(body);
+      }
+    });
+  }
+
+  // Pull blockers the agent flagged — things stalled on a human/credential/billing
+  // action — so the Tasks drawer can surface and manage them. We take lines under a
+  // "Blockers / blocked on" heading, plus any standalone 🔴/🟡 flag line (not table rows).
+  var BSEC = /^(#{1,3}\s*)?\**\s*(🔴|🟡)?\s*\**\s*(blockers?|blocked\s+on)\b/i;
+  var BFLAG = /^(🔴|🟡)/;
+  function harvestBlockers(s, text) {
+    s.blockers = s.blockers || []; s.blockersDone = s.blockersDone || [];
+    var lines = String(text).split('\n'), inSec = false;
+    function push(q) {
+      q = q.replace(/^[-*•]\s+/, '').replace(/^\d+\.\s+/, '').replace(/\*\*/g, '')
+           .replace(/^(🔴|🟡)\s*/, '').replace(/\s*\(#[\d,\s#]+\)\.?\s*$/, '').trim();
+      var k = q.toLowerCase().slice(0, 100);
+      if (q.length < 6 || q.length > 300) return;
+      if (s.blockers.some(function (b) { return b.toLowerCase().slice(0, 100) === k; })) return;
+      if (s.blockersDone.indexOf(k) >= 0) return;
+      s.blockers.push(q);
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i].trim();
+      if (!ln || /^\|/.test(ln)) continue;            // skip table rows (noisy)
+      if (BSEC.test(ln)) { inSec = true; continue; }
+      if (inSec && QEND.test(ln)) { inSec = false; }
+      if (BFLAG.test(ln)) { push(ln); continue; }
+      if (inSec) push(ln);
+    }
+  }
+
+  // Heuristic: find lines the agent is asking the human to decide/act on, even
+  // when it wrote prose instead of calling AskUserQuestion. We take lines under a
+  // "Needs you / flags / questions / action required" heading that read as asks,
+  // plus any standalone line that ends in a question mark.
+  var QSEC = /^(#{1,3}\s*)?\**\s*(needs?\s+(you|your\s+input)|action\s+required|flags?|questions?|decisions?|for\s+you|awaiting|to\s+decide|your\s+call|blockers?)\b/i;
+  var QEND = /^(#{1,3}\s*)?\**\s*(done|completed|summary|bonus|notes?|fyi|context|last\s+agent)\b/i;
+  var QASK = /\?|\b(merge|deploy|confirm|approve|choose|pick|decide|tell\s+me|let\s+me\s+know|which|should\s+i|do\s+you|please|review|verify|send|pay|transfer|unsubscribe|log\s*in|your\s+call|need\s+you)\b/i;
+  function extractQuestions(text) {
+    var lines = String(text).split('\n'), inSec = false, out = [], seen = {};
+    function push(q) {
+      q = q.replace(/^[-*•]\s+/, '').replace(/^\d+\.\s+/, '').replace(/\*\*/g, '').trim();
+      var k = q.toLowerCase().slice(0, 90);
+      if (q.length > 4 && q.length < 320 && !seen[k]) { seen[k] = 1; out.push(q); }
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i].trim();
+      if (!ln) continue;
+      if (QSEC.test(ln)) { inSec = true; var after = ln.replace(QSEC, '').replace(/^[:\s-]+/, '').trim(); if (after && QASK.test(after)) push(after); continue; }
+      if (inSec && QEND.test(ln)) { inSec = false; }
+      if (inSec) { if (QASK.test(ln)) push(ln); }
+      else if (/\?\s*$/.test(ln) && ln.length < 320) push(ln);
+    }
+    return out.slice(0, 8);
+  }
+
+  function agentUpdated() { try { window.dispatchEvent(new CustomEvent('prime-agent-update')); } catch (e) {} }
+  function openQuestionCount(s) {
+    return ((s && s.messages) || []).reduce(function (a, m) { return a + (m.cls === 'qcard' && !m.answered && m.questions ? m.questions.length : 0); }, 0);
+  }
+  // Read-only view of the active session for the left Tasks drawer's Agent tab.
+  window.__primeAgent = {
+    active: function () {
+      var s = active();
+      return {
+        id: s.id, title: s.title || 'Prime Agent', done: (s.done || []).slice(),
+        blockers: (s.blockers || []).slice(), open: openQuestionCount(s), running: running
+      };
+    }
+  };
+  // Dismiss a blocker the user has handled (so it won't resurface), or tell the
+  // agent it's cleared and let it continue.
+  window.__primeAgentResolveBlocker = function (text, tellAgent) {
+    var s = active(); s.blockers = s.blockers || []; s.blockersDone = s.blockersDone || [];
+    var k = String(text).toLowerCase().slice(0, 100);
+    s.blockers = s.blockers.filter(function (b) { return b.toLowerCase().slice(0, 100) !== k; });
+    if (s.blockersDone.indexOf(k) < 0) s.blockersDone.push(k);
+    saveSessions(); agentUpdated();
+    if (tellAgent) { window.__primeAgentOpenChat(); sendReply(s, 'Unblocked — you can proceed: ' + text); }
+  };
+
+  // An interactive question card for prose questions: each gets a reply box; one
+  // button sends all answered replies back to this session as the next turn.
+  function renderQuestionCard(s, qc) {
+    var card = document.createElement('div');
+    card.className = 'decision qcard' + (qc.answered ? ' answered' : '');
+    var inputs = [];
+    qc.questions.forEach(function (it, i) {
+      var blk = document.createElement('div'); blk.className = 'dblk';
+      var h = document.createElement('div'); h.className = 'dh'; h.textContent = 'Needs you'; blk.appendChild(h);
+      var qq = document.createElement('div'); qq.className = 'dq'; qq.textContent = it.q; blk.appendChild(qq);
+      var ot = document.createElement('div'); ot.className = 'dother';
+      var inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'Your answer…'; inp.value = it.answer || '';
+      inp.addEventListener('input', function () { it.answer = inp.value; });
+      ot.appendChild(inp); blk.appendChild(ot); card.appendChild(blk);
+      inputs.push(inp);
+    });
+    var foot = document.createElement('div'); foot.className = 'qfoot';
+    var btn = document.createElement('button'); btn.className = 'qsend'; btn.textContent = 'Send responses';
+    btn.addEventListener('click', function () {
+      if (qc.answered) return;
+      var parts = [];
+      qc.questions.forEach(function (it) { var a = (it.answer || '').trim(); if (a) parts.push('• ' + it.q + '\n   → ' + a); });
+      if (!parts.length) return;
+      qc.answered = true; card.classList.add('answered'); touch(s); agentUpdated();
+      var reply = 'My responses:\n' + parts.join('\n');
+      sendReply(s, reply);
+    });
+    foot.appendChild(btn); card.appendChild(foot);
+    logEl.appendChild(card); logEl.scrollTop = logEl.scrollHeight;
+    return card;
+  }
+  // Options for a turn whose message was just added to `s`. The prior messages go
+  // along so main.js can rebuild context if the CLI no longer has the session.
+  function sendOpts(s) {
+    return { model: modelSel.value, effort: effortSel.value, history: s.messages.slice(0, -1) };
+  }
+  // Send a reply turn to a specific session without disturbing other runs.
+  function sendReply(s, text) {
+    addMsg('user', text, s);
+    window.gmailClaude.send(text, s.id, !!s.started, sendOpts(s));
+    s.started = true; saveSessions();
+    if (s.id === activeId) setState('working');
+  }
   function toolLabel(b) {
     var n = b.name || 'tool', inp = b.input || {};
     if (inp.file_path) return n + ' · ' + String(inp.file_path).split('/').pop();
@@ -475,6 +647,7 @@
     thinkEl = null;
     (s.messages || []).forEach(function (m) {
       if (m.cls === 'decision' && m.dec) renderDecisionCard(m.dec);
+      else if (m.cls === 'qcard' && m.questions) renderQuestionCard(s, m);
       else addBubble(m.cls, m.text);
     });
     renderTasks(s.todos || []);
@@ -501,6 +674,7 @@
     activeId = id; setActiveId(id);
     renderSession(active());
     drawer.classList.remove('open');
+    agentUpdated();
   }
   function deleteSession(id) {
     sessions = sessions.filter(function (x) { return x.id !== id; });
@@ -528,11 +702,20 @@
     if (ev.type === 'system') { if (isActive) setState('working'); return; }
     if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
       ev.message.content.forEach(function (b) {
-        if (b.type === 'text' && b.text && b.text.trim()) addMsg('assistant', b.text.trim(), s);
+        if (b.type === 'text' && b.text && b.text.trim()) {
+          // Narration folds into the Thinking accordion while the turn runs; the
+          // LAST text block of the turn is promoted to a summary bubble at result.
+          var t = b.text.trim();
+          s._pending = t;
+          if (isActive) thinkStep(t.length > 220 ? t.slice(0, 220) + '…' : t);
+        }
         else if (b.type === 'thinking') { if (isActive) thinkStep('reasoning…'); }
         else if (b.type === 'tool_use') {
           if (b.name === 'TodoWrite' && b.input && b.input.todos) {
-            s.todos = b.input.todos; touch(s); if (isActive) renderTasks(s.todos);
+            s.todos = b.input.todos;
+            s.done = s.done || [];
+            s.todos.forEach(function (t) { if (t.status === 'completed') { var c = (t.content || t.activeForm || '').trim(); if (c && s.done.indexOf(c) < 0) s.done.push(c); } });
+            touch(s); if (isActive) renderTasks(s.todos); agentUpdated();
           } else if (b.name === 'AskUserQuestion') {
             var dec = { questions: normalizeQuestions(b.input), answered: false, answer: '' };
             s.messages.push({ cls: 'decision', dec: dec }); touch(s);
@@ -545,10 +728,16 @@
       return;
     }
     if (ev.type === 'result') {
-      if (!isActive) return;
       var bad = ev.is_error || (ev.subtype && ev.subtype !== 'success');
-      setState(bad ? 'error' : 'success');
-      if (bad && ev.subtype) addMsg('err', 'Stopped: ' + ev.subtype, s);
+      var detail = bad ? (ev.__detail || ev.subtype || 'unknown error') : '';
+      if (bad && s._pending === detail) s._pending = '';   // same text; show it once, as the error
+      flushSummary(s, isActive);          // promote the turn's final text to a bubble
+      if (bad) addMsg('err', 'Stopped: ' + detail, s);
+      if (isActive) setState(bad ? 'error' : 'success');
+      return;
+    }
+    if (ev.type === 'session-recovered') {
+      if (isActive) addBubble('tool', 'Saved session expired; continuing from this chat’s history…');
       return;
     }
     if (ev.type === 'bridge-error') {
@@ -557,6 +746,7 @@
       return;
     }
     if (ev.type === 'turn-closed') {
+      flushSummary(s, isActive);
       if (isActive && running) {
         if (ev.code) { addMsg('err', 'Claude exited (code ' + ev.code + ')' + (ev.stderr ? ': ' + ev.stderr : ''), s); markStopped(); setState('error'); }
         else setState('success');
@@ -597,7 +787,7 @@
     input.value = ''; input.style.height = '38px';
     setState('working');
     // resume once the session has had a turn; carry the chosen model + effort
-    window.gmailClaude.send(text, s.id, !!s.started, { model: modelSel.value, effort: effortSel.value });
+    window.gmailClaude.send(text, s.id, !!s.started, sendOpts(s));
     s.started = true; saveSessions();
   }
 
@@ -615,6 +805,18 @@
   function close() { panel.classList.remove('open'); fab.classList.remove('hidden'); }
   fab.addEventListener('click', open);
   minBtn.addEventListener('click', close);
+
+  // Hook for the Tasks panel: start a NEW chat (never stops a running agent) and
+  // prefill the composed task list. The user reviews and hits Send.
+  window.__primeAgentOpenChat = function () { panel.classList.add('open'); fab.classList.add('hidden'); renderSession(active()); };
+  window.__primeAgentCompose = function (text) {
+    var s = newSession(true);        // new active session; does not call stop()
+    renderSession(s);
+    panel.classList.add('open'); fab.classList.add('hidden');
+    input.value = text || '';
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+  };
 
   if (!sessions.length) newSession();
 })();

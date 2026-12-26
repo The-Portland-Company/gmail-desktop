@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('gmailClaude', {
     ipcRenderer.send('claude-send', {
       text: String(text || ''), sessionId: sessionId || '', resume: !!resume,
       model: (opts && opts.model) || '', effort: (opts && opts.effort) || '',
+      history: (opts && opts.history) || [],
     }),
   stop: () => ipcRenderer.send('claude-stop'),
   onEvent: (cb) => { if (typeof cb === 'function') claudeListeners.add(cb); },
@@ -107,6 +108,7 @@ window.addEventListener('DOMContentLoaded', () => {
   injectDarkReader();
   loadPlugin('gmail-tweaks.js');
   injectChatWidget();
+  loadPlugin('prime-tasks.js');
   reportUnread();
   setInterval(reportUnread, 4000);
   // Gmail is a long-lived SPA; Dark Reader keeps itself applied via its own observer.

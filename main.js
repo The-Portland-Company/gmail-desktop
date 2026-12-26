@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
+const { isMissingSession, errorDetail, buildRecoveryPrompt } = require('./claude-session');
 
 // Seed Google auth cookies once, so the app is signed in without a fresh login.
 async function importCookies(ses) {
@@ -35,10 +36,14 @@ async function importCookies(ses) {
   console.log('imported cookies:', ok, '/', list.length);
 }
 
-// A clean Chrome UA so Google's sign-in doesn't flag an "insecure browser".
+// A clean, CURRENT Chrome UA so Google's sign-in doesn't flag an "insecure
+// browser" and bounce us to the degraded "problem with your cookie settings"
+// page. Bump this to a current Chrome major periodically; a year-stale version
+// trips Google's auth surface. (Advertised version need not match Electron's
+// bundled Chromium — Google only rejects clearly outdated majors.)
 const CHROME_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+  '(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
 
 let win;
 
@@ -60,14 +65,21 @@ function createWindow() {
   const ses = win.webContents.session;
   ses.setUserAgent(CHROME_UA);
 
-  // Strip CSP so Dark Reader can be injected into the page (Gmail's CSP blocks inline scripts).
-  ses.webRequest.onHeadersReceived((details, cb) => {
-    const h = details.responseHeaders || {};
-    for (const k of Object.keys(h)) {
-      if (/^content-security-policy(-report-only)?$/i.test(k)) delete h[k];
+  // Strip CSP so Dark Reader can be injected into the page (Gmail's CSP blocks
+  // inline scripts). Scope this to the Gmail mail surface ONLY: rewriting
+  // response headers on accounts.google.com breaks the Set-Cookie the sign-in
+  // cookie-check depends on, which lands you on Google's "problem with your
+  // cookie settings" page and blocks login entirely.
+  ses.webRequest.onHeadersReceived(
+    { urls: ['https://mail.google.com/*', 'https://*.mail.google.com/*'] },
+    (details, cb) => {
+      const h = details.responseHeaders || {};
+      for (const k of Object.keys(h)) {
+        if (/^content-security-policy(-report-only)?$/i.test(k)) delete h[k];
+      }
+      cb({ responseHeaders: h });
     }
-    cb({ responseHeaders: h });
-  });
+  );
 
   // Auto-grant desktop notifications (and media) so Gmail alerts fire natively.
   ses.setPermissionRequestHandler((wc, permission, cb) => {
@@ -127,6 +139,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  app.userAgentFallback = CHROME_UA; // every surface uses the current UA
   createWindow();
   app.on('activate', () => {
     if (win) win.show();
@@ -162,6 +175,8 @@ function pidAlive(pid) { if (!pid) return false; try { process.kill(pid, 0); ret
 let currentRunId = null, currentPid = null;
 // runId -> { timer } tailer forwarding new log lines to the renderer.
 const tailers = new Map();
+// runId -> restart the turn in a fresh session, if the one it resumes is gone.
+const retries = new Map();
 
 function forward(runId, sessionId, ev) {
   if (win && !win.isDestroyed()) {
@@ -175,6 +190,7 @@ function forward(runId, sessionId, ev) {
 function startTailer(runId, sessionId, logPath, offset) {
   if (tailers.has(runId)) return;
   let buf = '';
+  let raw = '';                                          // non-JSON output (stderr), for error detail
   let pos = offset || 0;
   const tick = () => {
     let stat; try { stat = fs.statSync(logPath); } catch (e) { return; }
@@ -194,7 +210,21 @@ function startTailer(runId, sessionId, logPath, offset) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        let ev; try { ev = JSON.parse(line); } catch (e) { continue; }
+        let ev; try { ev = JSON.parse(line); } catch (e) { raw = (raw + '\n' + line).trim().slice(-2000); continue; }
+        if (ev.type === 'result') {
+          const retry = retries.get(runId);
+          retries.delete(runId);
+          if (retry && currentRunId === runId && isMissingSession(ev)) {
+            updateRun(runId, { status: 'error', ended: Date.now(), offset: pos });
+            stopTailer(runId);
+            currentPid = null;                           // this run is over; free the slot
+            forward(runId, sessionId, { type: 'session-recovered' });
+            retry();
+            return;
+          }
+          const detail = errorDetail(ev);
+          if (detail) ev.__detail = detail;
+        }
         forward(runId, sessionId, ev);
         if (ev.type === 'result') {
           updateRun(runId, { status: ev.is_error ? 'error' : 'done', ended: Date.now(), offset: pos });
@@ -206,7 +236,8 @@ function startTailer(runId, sessionId, logPath, offset) {
     const rec = readIndex()[runId];
     if (rec && rec.status === 'running' && !pidAlive(rec.pid)) {
       updateRun(runId, { status: 'error', ended: Date.now() });
-      forward(runId, sessionId, { type: 'turn-closed', code: rec.exitCode || 1 });
+      retries.delete(runId);
+      forward(runId, sessionId, { type: 'turn-closed', code: rec.exitCode || 1, stderr: (raw + '\n' + buf).trim().slice(-2000) });
       stopTailer(runId);
     }
   };
@@ -221,7 +252,7 @@ function stopTailer(runId) {
 
 const VALID_EFFORT = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 
-function runClaude(text, sessionId, resume, model, effort) {
+function runClaude(text, sessionId, resume, model, effort, history) {
   if (currentPid && pidAlive(currentPid)) return; // one turn at a time
   if (!sessionId) sessionId = crypto.randomUUID();
   ensureRunsDir();
@@ -276,15 +307,18 @@ function runClaude(text, sessionId, resume, model, effort) {
   });
   child.unref();
 
+  if (resume) retries.set(runId, () => runClaude(buildRecoveryPrompt(text, history), sessionId, false, model, effort));
+
   startTailer(runId, sessionId, logPath, 0);
 }
 
 ipcMain.on('claude-send', (e, payload) => {
   const p = payload || {};
   const text = typeof p === 'string' ? p : p.text;
-  if (text && String(text).trim()) runClaude(String(text).trim(), p.sessionId, !!p.resume, p.model, p.effort);
+  if (text && String(text).trim()) runClaude(String(text).trim(), p.sessionId, !!p.resume, p.model, p.effort, p.history);
 });
 ipcMain.on('claude-stop', () => {
+  retries.delete(currentRunId);
   if (currentPid) { try { process.kill(currentPid, 'SIGTERM'); } catch (e) {} }
 });
 
