@@ -220,10 +220,11 @@
     .decision.answered .dother { display:none; }
     /* prose-question card: a reply box per ask + one send button */
     .qcard .dother input { width:100%; }
-    .qcard .qfoot { display:flex; justify-content:flex-end; }
-    .qcard .qsend { background:#3b82f6; color:#fff; border:none; border-radius:9px; padding:8px 14px; font-size:12px; font-weight:600; cursor:pointer; }
-    .qcard .qsend:hover { background:#2f6fd6; }
-    .qcard.answered .qfoot, .qcard.answered .dother { display:none; }
+    .qcard .qfoot, .multi .qfoot { display:flex; justify-content:flex-end; }
+    .qcard .qsend, .multi .qsend { background:#3b82f6; color:#fff; border:none; border-radius:9px; padding:8px 14px; font-size:12px; font-weight:600; cursor:pointer; }
+    .multi .dother button { display:none; }
+    .qcard .qsend:hover, .multi .qsend:hover { background:#2f6fd6; }
+    .multi.answered .qfoot, .qcard.answered .qfoot, .qcard.answered .dother { display:none; }
   </style>
 
   <button class="fab" title="Prime Agent · Claude Code">
@@ -619,45 +620,69 @@
     if (input.question) return [{ header: input.header, question: input.question, options: input.options || [], multiSelect: !!input.multiSelect }];
     return [];
   }
+  // One question: picking an answer sends it. Several: each keeps its own pick in
+  // dec.picks, and one button sends them together once all are answered.
   function renderDecisionCard(s, dec) {
     var card = document.createElement('div');
-    card.className = 'decision' + (dec.answered || dec.held ? ' answered' : '');
-    (dec.questions || []).forEach(function (q) {
+    var multi = (dec.questions || []).length > 1;
+    dec.picks = dec.picks || [];
+    card.className = 'decision' + (multi ? ' multi' : '') + (dec.answered || dec.held ? ' answered' : '');
+    (dec.questions || []).forEach(function (q, i) {
+      var buttons = [];
+      function pick(v) {
+        if (dec.answered || dec.held) return;
+        dec.picks[i] = v;
+        buttons.forEach(function (x) { x.b.classList.toggle('chosen', x.label === v); });
+        if (!multi) answerDecision(s, card, dec);
+      }
       var blk = document.createElement('div'); blk.className = 'dblk';
       var h = document.createElement('div'); h.className = 'dh'; h.textContent = q.header || 'Decision'; blk.appendChild(h);
       var qq = document.createElement('div'); qq.className = 'dq'; qq.textContent = q.question || ''; blk.appendChild(qq);
       var opts = document.createElement('div'); opts.className = 'dopts';
       (q.options || []).forEach(function (o) {
         var b = document.createElement('button'); b.className = 'dopt';
-        if ((dec.answered ? dec.answer : dec.held) === o.label) b.classList.add('chosen');
+        if (dec.picks[i] === o.label) b.classList.add('chosen');
+        buttons.push({ b: b, label: o.label });
         b.innerHTML = '<div class="ol"></div>' + (o.description ? '<div class="od"></div>' : '');
         b.querySelector('.ol').textContent = o.label;
         if (o.description) b.querySelector('.od').textContent = o.description;
-        b.addEventListener('click', function () { answerDecision(s, card, dec, o.label); });
+        b.addEventListener('click', function () { inp.value = ''; pick(o.label); touch(s); });
         opts.appendChild(b);
       });
       blk.appendChild(opts);
       var other = document.createElement('div'); other.className = 'dother';
       var inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'Other…';
       var sbtn = document.createElement('button'); sbtn.textContent = 'Send';
-      function sendOther() { var v = inp.value.trim(); if (v) answerDecision(s, card, dec, v); }
+      function sendOther() { var v = inp.value.trim(); if (v) pick(v); }
+      if (dec.picks[i] && !buttons.some(function (x) { return x.label === dec.picks[i]; })) inp.value = dec.picks[i];
+      if (multi) inp.addEventListener('input', function () { pick(inp.value.trim()); });
       sbtn.addEventListener('click', sendOther);
       inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); sendOther(); } });
       other.appendChild(inp); other.appendChild(sbtn); blk.appendChild(other);
       card.appendChild(blk);
     });
+    if (multi) {
+      var foot = document.createElement('div'); foot.className = 'qfoot';
+      var all = document.createElement('button'); all.className = 'qsend'; all.textContent = 'Send answers';
+      all.addEventListener('click', function () {
+        if (dec.questions.every(function (q, i) { return dec.picks[i]; })) answerDecision(s, card, dec);
+        else addBubble('tool', 'Answer every question first.');
+      });
+      foot.appendChild(all); card.appendChild(foot);
+    }
     logEl.appendChild(card);
     logEl.scrollTop = logEl.scrollHeight;
     return card;
   }
+  function labelledAnswers(dec) {
+    return dec.questions.map(function (q, i) { return '• ' + (q.question || 'Decision') + '\n   → ' + dec.picks[i]; }).join('\n');
+  }
   // The agent asks mid-run, but its session can't take the answer until that run
   // ends, so it is held on the card (and saved) until then.
-  function answerDecision(s, card, dec, answer) {
+  function answerDecision(s, card, dec) {
     if (dec.answered || dec.held) return;
     card.classList.add('answered');
-    var ols = card.querySelectorAll('.dopt .ol');
-    ols.forEach(function (ol) { if (ol.textContent === answer) ol.parentElement.classList.add('chosen'); });
-    dec.held = answer; touch(s);
+    dec.held = dec.questions.length > 1 ? labelledAnswers(dec) : dec.picks[0]; touch(s);
     if (runs[s.id]) addBubble('tool', 'Answer saved; it will be sent when this run finishes.');
     else releaseHeld(s, true);
   }
@@ -665,9 +690,7 @@
   function releaseHeld(s, send) {
     var held = s.messages.filter(function (m) { return m.cls === 'decision' && m.dec && m.dec.held; }).map(function (m) { return m.dec; });
     if (!held.length) return;
-    var text = held.length === 1 ? held[0].held : held.map(function (d) {
-      return '• ' + ((d.questions[0] || {}).question || 'Decision') + '\n   → ' + d.held;
-    }).join('\n');
+    var text = held.length === 1 ? held[0].held : held.map(labelledAnswers).join('\n');
     held.forEach(function (d) { d.answered = send; d.answer = send ? d.held : ''; delete d.held; });
     function reopen() { held.forEach(function (d) { d.answered = false; d.answer = ''; }); }
     if (send) deliver(s, text, reopen);
@@ -757,7 +780,7 @@
           // Narration folds into the Thinking accordion while the turn runs; the
           // LAST text block of the turn is promoted to a summary bubble at result.
           var t = b.text.trim();
-          s._pending = t;
+          s._pending = t; saveSessions();     // main won't resend it if the app quits before the result
           if (isActive) thinkStep(t.length > 220 ? t.slice(0, 220) + '…' : t);
         }
         else if (b.type === 'thinking') { if (isActive) thinkStep('reasoning…'); }
@@ -783,6 +806,10 @@
       var bad = ev.is_error || (ev.subtype && ev.subtype !== 'success');
       var detail = bad ? (ev.__detail || ev.subtype || 'unknown error') : '';
       if (bad && s._pending === detail) s._pending = '';   // same text; show it once, as the error
+      // The result carries the turn's final text, so it is right even if the narration
+      // was missed. With nothing pending, skip a text this turn already showed.
+      var final = !bad && typeof ev.result === 'string' ? ev.result.trim() : '';
+      if (final && (s._pending || !shownThisTurn(s, final))) s._pending = final;
       flushSummary(s, isActive);          // promote the turn's final text to a bubble
       if (bad && !ev.__stopped) addMsg('err', 'Stopped: ' + detail, s);
       return;
@@ -801,6 +828,12 @@
       if (!ev.stopped && !ev.hadResult) addMsg('err', 'Claude exited (code ' + ev.code + ')' + (ev.stderr ? ': ' + ev.stderr : ''), s);
       runEnded(s, ev.stopped ? 'idle' : ev.status === 'done' ? 'success' : 'error');
     }
+  }
+  function shownThisTurn(s, text) {
+    for (var i = s.messages.length - 1; i >= 0 && s.messages[i].cls !== 'user'; i--) {
+      if (s.messages[i].cls === 'assistant' && s.messages[i].text === text) return true;
+    }
+    return false;
   }
   function runEnded(s, state) {
     setRunning(s, false);
@@ -823,15 +856,15 @@
 
   // Recovery: if a run was still in flight when the app/browser was last quit,
   // main.js kept it alive and is re-streaming it (a run that finished meanwhile has
-  // already been replayed and closed). Mark those chats as working, and reopen any
-  // card whose held answer has no run left to wait for.
+  // already been replayed and closed). Mark those chats as working; for the rest, show
+  // any text still pending and reopen cards whose held answer has no run to wait for.
   (function recover() {
     if (!window.gmailClaude || !window.gmailClaude.activeRuns) return;
     try {
       window.gmailClaude.activeRuns().then(function (live) {
         sessions.slice().forEach(function (s) {
           if ((live || []).some(function (r) { return r.sessionId === s.id; })) setRunning(s, true);
-          else if (!runs[s.id]) releaseHeld(s, false);
+          else if (!runs[s.id]) { flushSummary(s, s.id === activeId); releaseHeld(s, false); }
         });
       }).catch(function () {});
     } catch (e) {}

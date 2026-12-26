@@ -166,9 +166,21 @@ function claudeBin() {
 const RUNS_DIR = path.join(app.getPath('userData'), 'prime-agent-runs');
 const RUNS_INDEX = path.join(RUNS_DIR, 'index.json');
 function ensureRunsDir() { try { fs.mkdirSync(RUNS_DIR, { recursive: true }); } catch (e) {} }
-function readIndex() { try { return JSON.parse(fs.readFileSync(RUNS_INDEX, 'utf8')) || {}; } catch (e) { return {}; } }
-function writeIndex(ix) { try { fs.writeFileSync(RUNS_INDEX, JSON.stringify(ix)); } catch (e) {} }
-function updateRun(runId, patch) { const ix = readIndex(); ix[runId] = Object.assign({}, ix[runId], patch); writeIndex(ix); }
+// The index is kept in memory, so a failed save can't lose track of a live run,
+// and is replaced atomically on disk, so a crash mid-write can't corrupt it.
+let index = null;
+function readIndex() {
+  if (!index) { try { index = JSON.parse(fs.readFileSync(RUNS_INDEX, 'utf8')) || {}; } catch (e) { index = {}; } }
+  return index;
+}
+function writeIndex(ix) {                                // throws if it can't be saved
+  index = ix;
+  fs.writeFileSync(RUNS_INDEX + '.tmp', JSON.stringify(ix));
+  fs.renameSync(RUNS_INDEX + '.tmp', RUNS_INDEX);
+}
+function saveIndex(ix) { try { writeIndex(ix); } catch (e) { console.error('run index not saved', e); } }
+function patched(runId, patch) { const ix = readIndex(); return { ...ix, [runId]: { ...ix[runId], ...patch } }; }
+function updateRun(runId, patch) { saveIndex(patched(runId, patch)); }
 
 // runId -> child process, for runs this app instance launched.
 const children = new Map();
@@ -312,12 +324,17 @@ function runClaude(text, sessionId, resume, model, effort, history) {
   if (resume) args.push('--resume', sessionId);
   else args.push('--session-id', sessionId);
 
-  let out;
-  try { out = fs.openSync(logPath, 'a'); }
-  catch (e) { forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) }); return { ok: true }; }
-
-  let child;
+  // The message counts as accepted from here on; a failed start is reported as an event.
+  const failed = (e) => {
+    endRun(runId, { status: 'error' });
+    forward(runId, sessionId, { type: 'bridge-error', error: 'Could not start Claude: ' + String(e && e.message || e) });
+    return { ok: true };
+  };
+  // Recorded before launch: a run that isn't in the index couldn't be recovered or stopped.
+  let out, child;
   try {
+    writeIndex(patched(runId, { runId, sessionId, model: model || '', status: 'running', started: Date.now(), offset: 0, logPath }));
+    out = fs.openSync(logPath, 'a');
     child = spawn(claudeBin(), args, {
       cwd: os.homedir(),
       detached: true,                 // survive the parent (app) quitting mid-run
@@ -329,19 +346,16 @@ function runClaude(text, sessionId, resume, model, effort, history) {
       },
     });
   } catch (e) {
-    try { fs.closeSync(out); } catch (_) {}
-    forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) });
-    return { ok: true };                    // accepted; the failure is reported as an event
+    return failed(e);
+  } finally {
+    if (out !== undefined) { try { fs.closeSync(out); } catch (_) {} }   // the child holds its own fd now
   }
-  try { fs.closeSync(out); } catch (_) {}   // the child holds its own fd now
 
   children.set(runId, child);
-  updateRun(runId, { runId, sessionId, pid: child.pid, model: model || '', status: 'running', started: Date.now(), offset: 0, logPath });
+  child.on('error', failed);
+  try { writeIndex(patched(runId, { pid: child.pid, started: Date.now() })); }
+  catch (e) { child.kill('SIGTERM'); return failed(e); }
 
-  child.on('error', (e) => {
-    endRun(runId, { status: 'error' });
-    forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) });
-  });
   child.on('exit', (code) => {
     const rec = readIndex()[runId];
     if (rec && rec.status === 'running') updateRun(runId, { exitCode: code == null ? 1 : code });
@@ -376,7 +390,7 @@ ipcMain.on('claude-stop', (e, sessionId) => {
 // reporting. Returns the runs still in flight: [{ runId, sessionId, status }].
 ipcMain.handle('claude-active-runs', () => {
   ensureRunsDir();
-  const ix = readIndex();
+  const ix = { ...readIndex() };
   const now = Date.now();
   // Garbage-collect old finished runs and their logs (keep ~2 days). Saved before
   // any tailer starts: tailers update the index themselves.
@@ -386,7 +400,7 @@ ipcMain.handle('claude-active-runs', () => {
       delete ix[runId];
     }
   }
-  writeIndex(ix);
+  saveIndex(ix);
   // Reattach: alive runs keep streaming; dead ones are flushed from their saved
   // offset and closed right here, so only unseen events replay.
   for (const [runId, r] of Object.entries(ix)) {

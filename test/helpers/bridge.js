@@ -49,7 +49,7 @@ async function bridge(script, { setup, args = {} } = {}) {
       m._compile(fs.readFileSync(file, 'utf8') + '\\n;module.exports = { setWin: (w) => { win = w; }, timers: () => tailers.size };', file);
       m.exports.setWin({ isDestroyed: () => false, webContents: { send: (c, ev) => events.push(ev) } });
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-      const index = () => JSON.parse(fs.readFileSync(${JSON.stringify(path.join(runs, 'index.json'))}, 'utf8'));
+      const index = () => { try { return JSON.parse(fs.readFileSync(${JSON.stringify(path.join(runs, 'index.json'))}, 'utf8')); } catch (e) { return null; } };
       const api = {
         events, sleep, index, timers: m.exports.timers,
         send: (text, sessionId, extra) => on['claude-send']({}, { text, sessionId, resume: true, ...extra }),

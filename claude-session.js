@@ -39,6 +39,15 @@ function normalizeHistory(messages) {
   return out;
 }
 
+// One transcript line, cut to fit the cap if the message alone exceeds it.
+function historyLine(entry) {
+  let line = JSON.stringify(entry);
+  for (let keep = Math.min(entry.text.length, MAX_HISTORY_CHARS); line.length > MAX_HISTORY_CHARS; keep = Math.floor(keep * 0.9)) {
+    line = JSON.stringify({ ...entry, text: entry.text.slice(0, keep) + ' [message truncated]' });
+  }
+  return line;
+}
+
 // Prompt for a fresh session that replaces a pruned one: the visible chat as
 // background, then the new message. One JSON object per line keeps message
 // text from being mistaken for a turn boundary.
@@ -47,7 +56,7 @@ function buildRecoveryPrompt(text, messages) {
   const lines = [];
   let size = 0;
   for (let i = history.length - 1; i >= 0; i--) {
-    const line = JSON.stringify(history[i]);
+    const line = lines.length ? JSON.stringify(history[i]) : historyLine(history[i]);
     if (size + line.length > MAX_HISTORY_CHARS) break;
     size += line.length;
     lines.unshift(line);

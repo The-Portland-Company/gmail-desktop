@@ -35,3 +35,13 @@ test('buildRecoveryPrompt keeps the newest history within the cap and ends with 
   assert.ok(!p.includes('OLDEST') && !p.includes('UI-ONLY'));
   assert.ok(p.endsWith('New message:\nnew'));
 });
+
+test('an oversized newest message is truncated with a marker, not dropped', () => {
+  for (const ch of ['x', '\u0001', '😀']) {
+    const p = buildRecoveryPrompt('new', [{ cls: 'user', text: 'older' }, { cls: 'assistant', text: 'START' + ch.repeat(MAX_HISTORY_CHARS * 2) }]);
+    assert.match(p, /START/);
+    assert.match(p, /\[message truncated\]/);
+    assert.ok(p.length < MAX_HISTORY_CHARS + 2000);
+    assert.ok(p.endsWith('New message:\nnew'));
+  }
+});

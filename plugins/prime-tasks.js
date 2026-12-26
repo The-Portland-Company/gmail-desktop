@@ -51,7 +51,7 @@
       var sp = r.querySelector('span.yP[email], span[email]');
       var email = (sp && sp.getAttribute('email')) || '';
       out.push({
-        id: id, row: r,
+        id: id, threadId: (el && el.getAttribute('data-legacy-thread-id')) || '',
         from: cleanName(sp && (sp.getAttribute('name') || sp.innerText), email),
         email: email,
         subject: txt(r.querySelector('.bog')) || '(no subject)',
@@ -64,9 +64,9 @@
     });
     return out;
   }
-  // Archive / Delete through Gmail's own per-row controls. Gmail reuses row
-  // elements, so the row is looked up by thread id at click time (never a stored
-  // element) and re-checked before every event. Returns false if it can't be sure.
+  // Acting on a row. Gmail reuses row elements, so the row is looked up by thread id
+  // at click time (never a stored element) and re-checked before every event.
+  // Returns false if it can't be sure.
   var ACTS = {
     archive: 'li[data-tooltip="Archive"], li.brq, [aria-label="Archive"]',
     delete: 'li[data-tooltip="Delete"], li.bru, [aria-label="Delete"]'
@@ -75,10 +75,10 @@
     var els = [].slice.call(row.querySelectorAll('[data-legacy-thread-id]'));
     return row.isConnected && els.length > 0 && els.every(function (x) { return x.getAttribute('data-legacy-thread-id') === id; });
   }
-  function rowAction(id, name) {
+  function clickInRow(id, find) {
     try {
       var row = [].slice.call(document.querySelectorAll('div[role=main] tr.zA')).filter(function (r) { return rowIsThread(r, id); })[0];
-      var el = row && row.querySelector(ACTS[name]); if (!el) return false;
+      var el = row && find(row); if (!el) return false;
       return ['mouseover', 'mousedown', 'mouseup', 'click'].every(function (t) {
         if (!rowIsThread(row, id) || !row.contains(el)) return false;
         el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
@@ -86,6 +86,11 @@
       });
     } catch (e) { return false; }
   }
+  // Archive / Delete through Gmail's own per-row controls.
+  function rowAction(id, name) { return clickInRow(id, function (row) { return row.querySelector(ACTS[name]); }); }
+  // Open the conversation by clicking the row's subject span (plain text, not a
+  // link — so any URL inside the snippet/body isn't what gets followed).
+  function openRow(id) { return clickInRow(id, function (row) { return row.querySelector('.bog') || row.querySelector('span.bqe, .y6') || row; }); }
 
   /* --------------------------------------------------------------- shell --- */
   var host = document.createElement('div');
@@ -296,14 +301,10 @@
     var dt = document.createElement('span'); dt.className = 'dt'; dt.textContent = e.date;
     top.appendChild(fr); top.appendChild(dt); mid.appendChild(top);
     var sub = document.createElement('div'); sub.className = 'sub'; sub.textContent = e.subject; sub.title = 'Open this email'; mid.appendChild(sub);
-    function openEmail() {
-      // Open the conversation by clicking the row's subject span (plain text, not a
-      // link — so any URL inside the snippet/body isn't what gets followed).
-      var tgt = e.row.querySelector('.bog') || e.row.querySelector('span.bqe, .y6') || e.row;
-      ['mouseover', 'mousedown', 'mouseup', 'click'].forEach(function (t) {
-        try { tgt.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window })); } catch (x) {}
-      });
-      closeDrawer();
+    function openEmail() { if (openRow(e.id)) closeDrawer(); else refuse('opened'); }
+    function refuse(what) {
+      note.textContent = 'Not ' + what + ': this email could not be verified in the list. Rescan and try again.';
+      note.style.display = '';
     }
     top.style.cursor = 'pointer'; sub.style.cursor = 'pointer';
     top.addEventListener('click', openEmail); sub.addEventListener('click', openEmail);
@@ -336,8 +337,7 @@
     bEdit.addEventListener('click', function () { edit.classList.toggle('on'); if (edit.classList.contains('on')) ta.focus(); });
     function actNow(name) {
       if (rowAction(e.id, name)) { t.remove(); delete meta[e.id]; saveMeta(); setTimeout(render, 400); return; }
-      note.textContent = 'Not ' + name + 'd: this email could not be verified in the list. Rescan and try again.';
-      note.style.display = '';
+      refuse(name + 'd');
     }
     var bArch = document.createElement('button'); bArch.textContent = '🗃'; bArch.title = 'Archive now';
     bArch.addEventListener('click', function () { actNow('archive'); });
@@ -412,11 +412,12 @@
   function buildPrompt() {
     var q = emails.filter(function (e) { return metaFor(e.id).queued; });
     if (!q.length) return '';
-    var lines = ['Work these inbox tasks. For each: do the action, then archive or delete the email when the job is done.', ''];
+    var lines = ['Work these inbox tasks. For each: do the action, then archive or delete the email when the job is done.',
+      'Identify each email by its Gmail thread ID, never by sender or subject alone: others can look the same. If you cannot match the ID, leave the email alone and say so.', ''];
     q.forEach(function (e, i) {
       var m = metaFor(e.id);
       var a = (ACTION[m.action] || ACTION.read).label;
-      var line = (i + 1) + '. [' + a + '] From "' + e.from + '" — ' + e.subject;
+      var line = (i + 1) + '. [' + a + '] From "' + e.from + '" — ' + e.subject + ' (Gmail thread ID: ' + (e.threadId || 'unknown') + ')';
       if (m.note) line += '\n    → ' + m.note;
       lines.push(line);
     });

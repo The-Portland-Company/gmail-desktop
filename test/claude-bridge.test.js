@@ -175,4 +175,40 @@ describe('claude bridge', { concurrency: true }, () => {
     assert.equal(p.signalCode, 'SIGTERM');
     assert.equal(r.events.at(-1).stopped, true);
   }));
+
+  test('a run that cannot be recorded is reported and never launched', async () => {
+    const r = await bridge(async (b) => { const v = b.send('hello', 'a'); await b.sleep(500); return [v, b.timers()]; },
+      { setup: (home, runs) => fs.mkdirSync(path.join(runs, 'index.json', 'x'), { recursive: true }) });
+    assert.deepEqual(r.value, [{ ok: true }, 0]);
+    assert.deepEqual(types(r), ['bridge-error']);
+    assert.match(r.events[0].error, /Could not start Claude/);
+    assert.equal(r.launches.length, 0);
+  });
+
+  test('a run whose pid cannot be recorded is killed, reported, and frees the slot', async () => {
+    const r = await bridge(async (b) => {
+      const fs = require('fs'), real = fs.renameSync; let n = 0;
+      fs.renameSync = (...a) => { if (++n === 2) throw new Error('disk full'); return real(...a); };
+      b.send('hang', 'a');
+      const next = b.send('hello', 'b'); await b.closed();
+      return next;
+    });
+    assert.equal(r.events[0].type, 'bridge-error');
+    assert.match(r.events[0].error, /disk full/);
+    assert.deepEqual(r.value, { ok: true });
+  });
+
+  test('a failed save during a run does not lose its outcome, and the index is never written in place', async () => {
+    const r = await bridge(async (b) => {
+      const fs = require('fs'), real = fs.renameSync, write = fs.writeFileSync, direct = [];
+      fs.writeFileSync = (f, ...a) => { if (String(f).endsWith('index.json')) direct.push(f); return write(f, ...a); };
+      b.send('hello', 'a');
+      fs.renameSync = () => { throw new Error('disk full'); };
+      await b.closed();
+      fs.renameSync = real;
+      return direct;
+    });
+    assert.equal(r.events.at(-1).status, 'done');
+    assert.deepEqual(r.value, []);
+  });
 });

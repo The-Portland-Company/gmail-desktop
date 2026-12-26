@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { loadPlugin } = require('./helpers/mini-dom');
+const { loadPlugin, Ev } = require('./helpers/mini-dom');
 
 const flush = () => new Promise((r) => setImmediate(r));
 const chat = (id, messages = [], extra = {}) => ({ id, title: 'Chat ' + id, started: true, created: 1, updated: 1, messages, todos: [], ...extra });
@@ -167,4 +167,91 @@ test('only chats with a live run are marked working at launch', async () => {
   assert.equal(idle.working(), false);
   const busy = widget({ live: [{ runId: 'r', sessionId: 'A', status: 'running' }] }); await flush();
   assert.equal(busy.working(), true);
+});
+
+const texts = (w, id) => w.saved(id).messages.filter((m) => m.cls === 'assistant').map((m) => m.text);
+const result = (text) => ({ type: 'result', subtype: 'success', result: text });
+// A second widget starting from what the first one had saved.
+const relaunch = (w, live) => widget({ sessions: JSON.parse(w.store['prime-agent.sessions']), live });
+
+test('the final reply survives a quit between the last text and the result', async () => {
+  const w = widget(); await flush();
+  w.type('go'); await flush();
+  w.ev('A', say('Final answer'));
+  const again = relaunch(w);
+  again.ev('A', result('Final answer')); again.ev('A', DONE); await flush();
+  assert.deepEqual(texts(again, 'A'), ['Final answer']);
+});
+
+test('the final reply is taken from the result when the saved text is missing or older', async () => {
+  for (const _pending of [undefined, 'earlier narration']) {
+    const w = widget({ sessions: [chat('A', [{ cls: 'user', text: 'go' }], { _pending }), chat('B')] });
+    w.ev('A', result('Final answer')); w.ev('A', DONE); await flush();
+    assert.deepEqual(texts(w, 'A'), ['Final answer']);
+  }
+});
+
+test('the last text survives a quit when the run then ends without a result', async () => {
+  const w = widget(); await flush();
+  w.type('go'); await flush();
+  w.ev('A', say('Halfway there'));
+  const closed = relaunch(w);
+  closed.ev('A', { type: 'turn-closed', status: 'error', hadResult: false, code: 1 }); await flush();
+  assert.deepEqual(texts(closed, 'A'), ['Halfway there']);
+  const gone = relaunch(w); await flush();           // the run was already closed
+  assert.deepEqual(texts(gone, 'A'), ['Halfway there']);
+});
+
+test('each reply is shown once, with one or several results in a run', async () => {
+  const w = widget(); await flush();
+  w.type('go'); await flush();
+  w.ev('A', say('first')); w.ev('A', result('first'));
+  w.ev('A', result('first'));                        // nothing new to say
+  w.ev('A', say('second')); w.ev('A', result('second'));
+  w.ev('A', DONE); await flush();
+  assert.deepEqual(texts(w, 'A'), ['first', 'second']);
+  w.type('again'); await flush();
+  w.ev('A', result('second')); w.ev('A', DONE); await flush();   // same words, new turn
+  assert.deepEqual(texts(w, 'A'), ['first', 'second', 'second']);
+});
+
+const Q = (question, ...labels) => ({ question, options: labels.map((label) => ({ label })) });
+const askAll = (...questions) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'AskUserQuestion', input: { questions } }] } });
+
+test('a multi-question card is sent once every question has its own answer', async () => {
+  const w = widget(); await flush();
+  w.type('go'); await flush();
+  w.ev('A', askAll(Q('Deploy?', 'Yes', 'No'), Q('Notify?', 'Yes', 'No')));
+  w.$$('.dopt')[0].click();
+  assert.deepEqual(w.$$('.dopt').map((b) => b.classList.contains('chosen')), [true, false, false, false]);
+  w.$('.multi .qsend').click();
+  assert.equal(w.saved('A').messages.at(-1).dec.held, undefined);
+  w.$$('.dopt')[3].click(); w.$('.multi .qsend').click();
+  w.ev('A', DONE); await flush();
+  assert.equal(w.sent.length, 2);
+  assert.equal(w.sent[1].text, '• Deploy?\n   → Yes\n• Notify?\n   → No');
+});
+
+test('answers held on several cards are each labelled with their own question', async () => {
+  const w = widget(); await flush();
+  w.type('go'); await flush();
+  w.ev('A', askAll(Q('Color?', 'Red'))); w.ev('A', askAll(Q('Size?', 'S'), Q('Shape?', 'Round')));
+  w.$$('.dopt').forEach((b) => b.click()); w.$('.multi .qsend').click();
+  w.ev('A', DONE); await flush();
+  assert.equal(w.sent[1].text, '• Color?\n   → Red\n• Size?\n   → S\n• Shape?\n   → Round');
+});
+
+test('a reopened multi-question card keeps its picks, including typed ones', async () => {
+  const w = widget(); await flush();
+  w.type('go'); await flush();
+  w.ev('A', askAll(Q('Color?', 'Red'), Q('Size?', 'S')));
+  w.$$('.dopt')[0].click();
+  const other = w.$$('.multi .dother input')[1]; other.value = 'huge'; other.dispatchEvent(new Ev('input'));
+  w.$('.multi .qsend').click();
+  w.ev('A', { type: 'turn-closed', stopped: true, status: 'error', hadResult: false, code: 1 }); await flush();
+  assert.equal(w.sent.length, 1);
+  assert.equal(w.$('.multi').classList.contains('answered'), false);
+  assert.equal(w.$$('.multi .dother input')[1].value, 'huge');
+  w.$('.multi .qsend').click(); await flush();
+  assert.equal(w.sent[1].text, '• Color?\n   → Red\n• Size?\n   → huge');
 });
