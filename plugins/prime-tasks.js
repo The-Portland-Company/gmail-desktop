@@ -64,18 +64,26 @@
     });
     return out;
   }
-  // Archive / Delete through Gmail's own per-row controls.
+  // Archive / Delete through Gmail's own per-row controls. Gmail reuses row
+  // elements, so the row is looked up by thread id at click time (never a stored
+  // element) and re-checked before every event. Returns false if it can't be sure.
   var ACTS = {
     archive: 'li[data-tooltip="Archive"], li.brq, [aria-label="Archive"]',
     delete: 'li[data-tooltip="Delete"], li.bru, [aria-label="Delete"]'
   };
-  function rowAction(row, name) {
+  function rowIsThread(row, id) {
+    var els = [].slice.call(row.querySelectorAll('[data-legacy-thread-id]'));
+    return row.isConnected && els.length > 0 && els.every(function (x) { return x.getAttribute('data-legacy-thread-id') === id; });
+  }
+  function rowAction(id, name) {
     try {
-      var el = row.querySelector(ACTS[name]); if (!el) return false;
-      ['mouseover', 'mousedown', 'mouseup', 'click'].forEach(function (t) {
+      var row = [].slice.call(document.querySelectorAll('div[role=main] tr.zA')).filter(function (r) { return rowIsThread(r, id); })[0];
+      var el = row && row.querySelector(ACTS[name]); if (!el) return false;
+      return ['mouseover', 'mousedown', 'mouseup', 'click'].every(function (t) {
+        if (!rowIsThread(row, id) || !row.contains(el)) return false;
         el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+        return true;
       });
-      return true;
     } catch (e) { return false; }
   }
 
@@ -326,10 +334,15 @@
 
     var bEdit = document.createElement('button'); bEdit.textContent = '✎'; bEdit.title = 'Edit the task';
     bEdit.addEventListener('click', function () { edit.classList.toggle('on'); if (edit.classList.contains('on')) ta.focus(); });
+    function actNow(name) {
+      if (rowAction(e.id, name)) { t.remove(); delete meta[e.id]; saveMeta(); setTimeout(render, 400); return; }
+      note.textContent = 'Not ' + name + 'd: this email could not be verified in the list. Rescan and try again.';
+      note.style.display = '';
+    }
     var bArch = document.createElement('button'); bArch.textContent = '🗃'; bArch.title = 'Archive now';
-    bArch.addEventListener('click', function () { if (rowAction(e.row, 'archive')) { t.remove(); delete meta[e.id]; saveMeta(); setTimeout(render, 400); } });
+    bArch.addEventListener('click', function () { actNow('archive'); });
     var bDel = document.createElement('button'); bDel.textContent = '🗑'; bDel.title = 'Delete now';
-    bDel.addEventListener('click', function () { if (rowAction(e.row, 'delete')) { t.remove(); delete meta[e.id]; saveMeta(); setTimeout(render, 400); } });
+    bDel.addEventListener('click', function () { actNow('delete'); });
     ib.appendChild(bEdit); ib.appendChild(bArch); ib.appendChild(bDel);
     acts.appendChild(ib); mid.appendChild(acts); mid.appendChild(edit);
 

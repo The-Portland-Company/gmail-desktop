@@ -297,7 +297,8 @@
   var sessionsBtn = $('.sessions'), newBtn = $('.new'), drawer = $('.drawer'), dcloseBtn = $('.dclose'),
       newInDrawer = $('.newbtn'), slist = $('.slist');
 
-  var running = false;
+  var running = false;                 // the active chat has a run in flight
+  var runs = {};                       // session id -> true while its run is in flight
 
   function setState(s) { // idle | working | success | error
     dot.className = 'dot ' + s;
@@ -380,7 +381,7 @@
   // A real message closes any open "Thinking" group; tool chatter isn't saved.
   function addMsg(cls, text, sess) {
     var s = sess || active();
-    if (cls !== 'tool') closeThinking();
+    if (cls !== 'tool' && s.id === activeId) closeThinking();
     if (s.id === activeId) addBubble(cls, text);
     if (cls !== 'tool') {
       s.messages.push({ cls: cls, text: text });
@@ -397,11 +398,11 @@
   function thinkStep(label) {
     if (!thinkEl) {
       thinkCount = 0;
-      thinkEl = document.createElement('div');
+      var el = thinkEl = document.createElement('div');
       thinkEl.className = 'think';
       thinkEl.innerHTML = '<div class="th"><span class="sp"></span><span class="tl">Thinking…</span>'
         + '<span class="cz">▶</span></div><div class="tb"></div>';
-      thinkEl.querySelector('.th').addEventListener('click', function () { thinkEl.classList.toggle('open'); });
+      thinkEl.querySelector('.th').addEventListener('click', function () { el.classList.toggle('open'); });
       logEl.appendChild(thinkEl);
     }
     var row = document.createElement('div'); row.className = 'ti'; row.textContent = label;
@@ -429,7 +430,7 @@
       if (qs.length) {
         var qc = { cls: 'qcard', questions: qs.map(function (q) { return { q: q, answer: '' }; }), answered: false };
         s.messages.push(qc); touch(s);
-        if (isActive) { closeThinking(); renderQuestionCard(s, qc); setState('success'); }
+        if (isActive) { closeThinking(); renderQuestionCard(s, qc); }
       }
       agentUpdated();
     } else if (isActive) closeThinking();
@@ -522,7 +523,13 @@
     s.blockers = s.blockers.filter(function (b) { return b.toLowerCase().slice(0, 100) !== k; });
     if (s.blockersDone.indexOf(k) < 0) s.blockersDone.push(k);
     saveSessions(); agentUpdated();
-    if (tellAgent) { window.__primeAgentOpenChat(); sendReply(s, 'Unblocked — you can proceed: ' + text); }
+    if (tellAgent) {
+      window.__primeAgentOpenChat();
+      deliver(s, 'Unblocked — you can proceed: ' + text, function () {
+        s.blockersDone = s.blockersDone.filter(function (b) { return b !== k; });
+        s.blockers.push(text);
+      });
+    }
   };
 
   // An interactive question card for prose questions: each gets a reply box; one
@@ -550,7 +557,7 @@
       if (!parts.length) return;
       qc.answered = true; card.classList.add('answered'); touch(s); agentUpdated();
       var reply = 'My responses:\n' + parts.join('\n');
-      sendReply(s, reply);
+      deliver(s, reply, function () { qc.answered = false; });
     });
     foot.appendChild(btn); card.appendChild(foot);
     logEl.appendChild(card); logEl.scrollTop = logEl.scrollHeight;
@@ -561,12 +568,40 @@
   function sendOpts(s) {
     return { model: modelSel.value, effort: effortSel.value, history: s.messages.slice(0, -1) };
   }
-  // Send a reply turn to a specific session without disturbing other runs.
-  function sendReply(s, text) {
+  function setRunning(s, on) {
+    if (on) runs[s.id] = true; else delete runs[s.id];
+    if (s.id === activeId) setState(on ? 'working' : 'idle');
+  }
+  // Send `text` as the next turn of `s`. Only one run can be active at a time; if
+  // the message can't be taken, it is withdrawn from the chat, `restore` puts the
+  // caller's input or card back, and the user is told.
+  function deliver(s, text, restore) {
+    if (runs[s.id]) { undelivered(s, restore, 'this chat is still working'); return; }
+    var title = s.title, started = !!s.started;
     addMsg('user', text, s);
-    window.gmailClaude.send(text, s.id, !!s.started, sendOpts(s));
+    var msg = s.messages[s.messages.length - 1];
+    setRunning(s, true);
+    // resume once the session has had a turn; carry the chosen model + effort
+    var sent = window.gmailClaude.send(text, s.id, started, sendOpts(s));
     s.started = true; saveSessions();
-    if (s.id === activeId) setState('working');
+    function refused(why, stillRunning) {
+      s.messages = s.messages.filter(function (m) { return m !== msg; });
+      s.title = title; s.started = started;
+      setRunning(s, stillRunning);
+      undelivered(s, restore, why);
+    }
+    Promise.resolve(sent).then(function (r) {
+      if (!r || r.ok !== false) return;
+      var other = sessions.filter(function (x) { return x.id === r.busy && x !== s; })[0];
+      refused(other ? 'Prime Agent is still working in “' + other.title + '”' : 'Prime Agent is still working', r.busy === s.id);
+    }, function (e) { refused(String(e && e.message || e), false); });
+  }
+  function undelivered(s, restore, why) {
+    restore();
+    touch(s); agentUpdated();
+    if (s.id !== activeId) return;
+    renderSession(s);
+    addBubble('tool', 'Not sent: ' + why + '. Wait for it to finish or stop it, then send again.');
   }
   function toolLabel(b) {
     var n = b.name || 'tool', inp = b.input || {};
@@ -584,9 +619,9 @@
     if (input.question) return [{ header: input.header, question: input.question, options: input.options || [], multiSelect: !!input.multiSelect }];
     return [];
   }
-  function renderDecisionCard(dec) {
+  function renderDecisionCard(s, dec) {
     var card = document.createElement('div');
-    card.className = 'decision' + (dec.answered ? ' answered' : '');
+    card.className = 'decision' + (dec.answered || dec.held ? ' answered' : '');
     (dec.questions || []).forEach(function (q) {
       var blk = document.createElement('div'); blk.className = 'dblk';
       var h = document.createElement('div'); h.className = 'dh'; h.textContent = q.header || 'Decision'; blk.appendChild(h);
@@ -594,18 +629,18 @@
       var opts = document.createElement('div'); opts.className = 'dopts';
       (q.options || []).forEach(function (o) {
         var b = document.createElement('button'); b.className = 'dopt';
-        if (dec.answered && dec.answer === o.label) b.classList.add('chosen');
+        if ((dec.answered ? dec.answer : dec.held) === o.label) b.classList.add('chosen');
         b.innerHTML = '<div class="ol"></div>' + (o.description ? '<div class="od"></div>' : '');
         b.querySelector('.ol').textContent = o.label;
         if (o.description) b.querySelector('.od').textContent = o.description;
-        b.addEventListener('click', function () { answerDecision(card, dec, o.label); });
+        b.addEventListener('click', function () { answerDecision(s, card, dec, o.label); });
         opts.appendChild(b);
       });
       blk.appendChild(opts);
       var other = document.createElement('div'); other.className = 'dother';
       var inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'Other…';
       var sbtn = document.createElement('button'); sbtn.textContent = 'Send';
-      function sendOther() { var v = inp.value.trim(); if (v) answerDecision(card, dec, v); }
+      function sendOther() { var v = inp.value.trim(); if (v) answerDecision(s, card, dec, v); }
       sbtn.addEventListener('click', sendOther);
       inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); sendOther(); } });
       other.appendChild(inp); other.appendChild(sbtn); blk.appendChild(other);
@@ -615,14 +650,28 @@
     logEl.scrollTop = logEl.scrollHeight;
     return card;
   }
-  function answerDecision(card, dec, answer) {
-    if (dec.answered) return;
-    dec.answered = true; dec.answer = answer;
+  // The agent asks mid-run, but its session can't take the answer until that run
+  // ends, so it is held on the card (and saved) until then.
+  function answerDecision(s, card, dec, answer) {
+    if (dec.answered || dec.held) return;
     card.classList.add('answered');
     var ols = card.querySelectorAll('.dopt .ol');
     ols.forEach(function (ol) { if (ol.textContent === answer) ol.parentElement.classList.add('chosen'); });
-    touch(active());
-    input.value = answer; submit();     // send the choice as the next (resumed) turn
+    dec.held = answer; touch(s);
+    if (runs[s.id]) addBubble('tool', 'Answer saved; it will be sent when this run finishes.');
+    else releaseHeld(s, true);
+  }
+  // The run ended: send the held answers, or reopen their cards if it ended badly.
+  function releaseHeld(s, send) {
+    var held = s.messages.filter(function (m) { return m.cls === 'decision' && m.dec && m.dec.held; }).map(function (m) { return m.dec; });
+    if (!held.length) return;
+    var text = held.length === 1 ? held[0].held : held.map(function (d) {
+      return '• ' + ((d.questions[0] || {}).question || 'Decision') + '\n   → ' + d.held;
+    }).join('\n');
+    held.forEach(function (d) { d.answered = send; d.answer = send ? d.held : ''; delete d.held; });
+    function reopen() { held.forEach(function (d) { d.answered = false; d.answer = ''; }); }
+    if (send) deliver(s, text, reopen);
+    else undelivered(s, reopen, 'the run ended before your answer could be used');
   }
 
   var TASK_IC = { completed: '✓', in_progress: '⟳', pending: '○', stopped: '■' };
@@ -646,13 +695,13 @@
     logEl.innerHTML = '';
     thinkEl = null;
     (s.messages || []).forEach(function (m) {
-      if (m.cls === 'decision' && m.dec) renderDecisionCard(m.dec);
+      if (m.cls === 'decision' && m.dec) renderDecisionCard(s, m.dec);
       else if (m.cls === 'qcard' && m.questions) renderQuestionCard(s, m);
       else addBubble(m.cls, m.text);
     });
     renderTasks(s.todos || []);
     titleEl.textContent = s.title || 'Prime Agent';
-    setState('idle');
+    setState(runs[s.id] ? 'working' : 'idle');
   }
 
   function renderSessionList() {
@@ -670,13 +719,14 @@
   }
 
   function switchTo(id) {
-    if (running) window.gmailClaude.stop();
+    if (running) window.gmailClaude.stop(activeId);
     activeId = id; setActiveId(id);
     renderSession(active());
     drawer.classList.remove('open');
     agentUpdated();
   }
   function deleteSession(id) {
+    if (runs[id]) { window.gmailClaude.stop(id); delete runs[id]; }   // nothing could show or stop it any more
     sessions = sessions.filter(function (x) { return x.id !== id; });
     if (activeId === id) { activeId = sessions[0] ? sessions[0].id : ''; setActiveId(activeId); }
     saveSessions();
@@ -685,21 +735,22 @@
     renderSession(active());
   }
   function startNew() {
-    if (running) window.gmailClaude.stop();
+    if (running) window.gmailClaude.stop(activeId);
     newSession();
     renderSession(active());
     drawer.classList.remove('open');
     input.focus();
   }
 
+  // The chat an event belongs to; undefined once that chat has been deleted.
   function sessionFor(ev) {
-    var sid = (ev && ev.__sessionId) || activeId;
-    return sessions.filter(function (x) { return x.id === sid; })[0] || active();
+    return sessions.filter(function (x) { return x.id === ev.__sessionId; })[0];
   }
   function handleEvent(ev) {
     if (!ev || !ev.type) return;
-    var s = sessionFor(ev), isActive = (s.id === activeId);
-    if (ev.type === 'system') { if (isActive) setState('working'); return; }
+    var s = sessionFor(ev); if (!s) return;
+    var isActive = (s.id === activeId);
+    if (ev.type === 'system') { setRunning(s, true); return; }
     if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
       ev.message.content.forEach(function (b) {
         if (b.type === 'text' && b.text && b.text.trim()) {
@@ -719,7 +770,7 @@
           } else if (b.name === 'AskUserQuestion') {
             var dec = { questions: normalizeQuestions(b.input), answered: false, answer: '' };
             s.messages.push({ cls: 'decision', dec: dec }); touch(s);
-            if (isActive) { closeThinking(); renderDecisionCard(dec); setState('success'); }
+            if (isActive) { closeThinking(); renderDecisionCard(s, dec); }
           } else if (isActive) {
             thinkStep(toolLabel(b));
           }
@@ -727,13 +778,13 @@
       });
       return;
     }
+    // The run stays active until `turn-closed`: more results can follow this one.
     if (ev.type === 'result') {
       var bad = ev.is_error || (ev.subtype && ev.subtype !== 'success');
       var detail = bad ? (ev.__detail || ev.subtype || 'unknown error') : '';
       if (bad && s._pending === detail) s._pending = '';   // same text; show it once, as the error
       flushSummary(s, isActive);          // promote the turn's final text to a bubble
-      if (bad) addMsg('err', 'Stopped: ' + detail, s);
-      if (isActive) setState(bad ? 'error' : 'success');
+      if (bad && !ev.__stopped) addMsg('err', 'Stopped: ' + detail, s);
       return;
     }
     if (ev.type === 'session-recovered') {
@@ -742,39 +793,46 @@
     }
     if (ev.type === 'bridge-error') {
       addMsg('err', ev.error || 'Bridge error', s);
-      if (isActive) { markStopped(); setState('error'); }
+      runEnded(s, 'error');
       return;
     }
     if (ev.type === 'turn-closed') {
       flushSummary(s, isActive);
-      if (isActive && running) {
-        if (ev.code) { addMsg('err', 'Claude exited (code ' + ev.code + ')' + (ev.stderr ? ': ' + ev.stderr : ''), s); markStopped(); setState('error'); }
-        else setState('success');
-      }
+      if (!ev.stopped && !ev.hadResult) addMsg('err', 'Claude exited (code ' + ev.code + ')' + (ev.stderr ? ': ' + ev.stderr : ''), s);
+      runEnded(s, ev.stopped ? 'idle' : ev.status === 'done' ? 'success' : 'error');
     }
   }
+  function runEnded(s, state) {
+    setRunning(s, false);
+    if (state !== 'success') markStopped(s);
+    if (s.id === activeId) setState(state);
+    agentUpdated();
+    releaseHeld(s, state === 'success');
+  }
 
-  function markStopped() {
-    var s = active(); var changed = false;
+  function markStopped(s) {
+    var changed = false;
     s.todos = (s.todos || []).map(function (t) {
       if (t.status === 'in_progress' || t.status === 'pending') { changed = true; return Object.assign({}, t, { status: 'stopped' }); }
       return t;
     });
-    if (changed) { touch(s); renderTasks(s.todos); }
+    if (changed) { touch(s); if (s.id === activeId) renderTasks(s.todos); }
   }
 
   window.gmailClaude.onEvent(handleEvent);
 
   // Recovery: if a run was still in flight when the app/browser was last quit,
-  // main.js kept it alive (or captured its finish) and is now re-streaming it.
-  // Surface the working state for the active session; events flow via handleEvent.
+  // main.js kept it alive and is re-streaming it (a run that finished meanwhile has
+  // already been replayed and closed). Mark those chats as working, and reopen any
+  // card whose held answer has no run left to wait for.
   (function recover() {
     if (!window.gmailClaude || !window.gmailClaude.activeRuns) return;
     try {
-      window.gmailClaude.activeRuns().then(function (runs) {
-        if (!runs || !runs.length) return;
-        var mine = runs.filter(function (r) { return r.sessionId === activeId; })[0];
-        if (mine && (mine.status === 'running' || mine.status === 'finishing')) setState('working');
+      window.gmailClaude.activeRuns().then(function (live) {
+        sessions.slice().forEach(function (s) {
+          if ((live || []).some(function (r) { return r.sessionId === s.id; })) setRunning(s, true);
+          else if (!runs[s.id]) releaseHeld(s, false);
+        });
       }).catch(function () {});
     } catch (e) {}
   })();
@@ -782,17 +840,12 @@
   function submit() {
     var text = input.value.trim();
     if (!text || running) return;
-    var s = active();
-    addMsg('user', text);
     input.value = ''; input.style.height = '38px';
-    setState('working');
-    // resume once the session has had a turn; carry the chosen model + effort
-    window.gmailClaude.send(text, s.id, !!s.started, sendOpts(s));
-    s.started = true; saveSessions();
+    deliver(active(), text, function () { input.value = text + (input.value ? '\n' + input.value : ''); });
   }
 
   sendBtn.addEventListener('click', submit);
-  stopBtn.addEventListener('click', function () { window.gmailClaude.stop(); addBubble('tool', 'stop requested…'); });
+  stopBtn.addEventListener('click', function () { window.gmailClaude.stop(activeId); addBubble('tool', 'stop requested…'); });
   input.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
   input.addEventListener('input', function () { input.style.height = '38px'; input.style.height = Math.min(input.scrollHeight, 120) + 'px'; });
 

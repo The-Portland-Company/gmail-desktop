@@ -2,7 +2,7 @@ const { app, BrowserWindow, session, ipcMain, shell, Menu } = require('electron'
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const crypto = require('crypto');
 const { isMissingSession, errorDetail, buildRecoveryPrompt } = require('./claude-session');
 
@@ -169,10 +169,38 @@ function ensureRunsDir() { try { fs.mkdirSync(RUNS_DIR, { recursive: true }); } 
 function readIndex() { try { return JSON.parse(fs.readFileSync(RUNS_INDEX, 'utf8')) || {}; } catch (e) { return {}; } }
 function writeIndex(ix) { try { fs.writeFileSync(RUNS_INDEX, JSON.stringify(ix)); } catch (e) {} }
 function updateRun(runId, patch) { const ix = readIndex(); ix[runId] = Object.assign({}, ix[runId], patch); writeIndex(ix); }
-function pidAlive(pid) { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
 
-// runId -> active turn's child (while this app instance owns it), for Stop.
-let currentRunId = null, currentPid = null;
+// runId -> child process, for runs this app instance launched.
+const children = new Map();
+
+// When process `pid` started (ms), or null if there is no such process.
+function processStart(pid) {
+  if (!pid) return null;
+  try {
+    const out = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { LC_ALL: 'C', TZ: 'UTC' } });
+    return Date.parse(out.trim() + ' UTC') || null;
+  } catch (e) { return null; }
+}
+// Is this run's own process still going? A pid from the index may since have been
+// reused, so a reattached run also has to match the time we launched it
+// (ps reports whole seconds).
+function runAlive(runId, rec) {
+  const child = children.get(runId);
+  if (child) return child.exitCode === null && child.signalCode === null;
+  const start = processStart(rec.pid);
+  return start !== null && rec.started - start > -1000 && rec.started - start < 5000;
+}
+function killRun(runId, rec) {
+  if (!runAlive(runId, rec)) return;
+  const child = children.get(runId);
+  try { if (child) child.kill('SIGTERM'); else process.kill(rec.pid, 'SIGTERM'); } catch (e) {}
+}
+// The run currently holding the single slot: [runId, record], or undefined. It
+// keeps the slot until its tailer has closed it, so its restart can't be blocked.
+function activeRun() {
+  return Object.entries(readIndex()).find(([id, r]) => r && r.status === 'running' && (tailers.has(id) || runAlive(id, r)));
+}
+
 // runId -> { timer } tailer forwarding new log lines to the renderer.
 const tailers = new Map();
 // runId -> restart the turn in a fresh session, if the one it resumes is gone.
@@ -185,61 +213,64 @@ function forward(runId, sessionId, ev) {
 }
 
 // Poll a run's JSONL log from `offset`, parse whole lines, forward them, and
-// persist the new offset + terminal status. Idempotent: starting a tailer that
-// already runs is a no-op.
+// persist the offset after each one, so a restart never replays or splits a line.
+// A run ends when its process exits, not at its first result: background work can
+// make the CLI write further results. The end is announced once, as `turn-closed`.
+// Idempotent: starting a tailer that already runs is a no-op.
 function startTailer(runId, sessionId, logPath, offset) {
   if (tailers.has(runId)) return;
-  let buf = '';
+  let buf = Buffer.alloc(0);                             // bytes after the last complete line
   let raw = '';                                          // non-JSON output (stderr), for error detail
-  let pos = offset || 0;
+  let done = offset || 0;                                // end of the last complete line
+  const readNew = () => {
+    const size = fs.statSync(logPath).size;
+    if (size < done + buf.length) { done = 0; buf = Buffer.alloc(0); }   // file truncated/rotated
+    const pos = done + buf.length;
+    if (size === pos) return;
+    const fd = fs.openSync(logPath, 'r');
+    try {
+      const b = Buffer.alloc(size - pos);
+      buf = Buffer.concat([buf, b.subarray(0, fs.readSync(fd, b, 0, b.length, pos))]);
+    } finally { fs.closeSync(fd); }
+  };
   const tick = () => {
-    let stat; try { stat = fs.statSync(logPath); } catch (e) { return; }
-    if (stat.size < pos) { pos = 0; buf = ''; }         // file truncated/rotated
-    if (stat.size > pos) {
-      try {
-        const fd = fs.openSync(logPath, 'r');
-        const len = stat.size - pos;
-        const b = Buffer.alloc(len);
-        fs.readSync(fd, b, 0, len, pos);
-        fs.closeSync(fd);
-        pos = stat.size;
-        buf += b.toString('utf8');
-      } catch (e) { return; }
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        let ev; try { ev = JSON.parse(line); } catch (e) { raw = (raw + '\n' + line).trim().slice(-2000); continue; }
-        if (ev.type === 'result') {
-          const retry = retries.get(runId);
-          retries.delete(runId);
-          if (retry && currentRunId === runId && isMissingSession(ev)) {
-            updateRun(runId, { status: 'error', ended: Date.now(), offset: pos });
-            stopTailer(runId);
-            currentPid = null;                           // this run is over; free the slot
-            forward(runId, sessionId, { type: 'session-recovered' });
-            retry();
-            return;
-          }
-          const detail = errorDetail(ev);
-          if (detail) ev.__detail = detail;
-        }
-        forward(runId, sessionId, ev);
-        if (ev.type === 'result') {
-          updateRun(runId, { status: ev.is_error ? 'error' : 'done', ended: Date.now(), offset: pos });
-        }
-      }
-      updateRun(runId, { offset: pos });
-    }
-    // Finalize a run whose process has died without emitting a result.
     const rec = readIndex()[runId];
-    if (rec && rec.status === 'running' && !pidAlive(rec.pid)) {
-      updateRun(runId, { status: 'error', ended: Date.now() });
-      retries.delete(runId);
-      forward(runId, sessionId, { type: 'turn-closed', code: rec.exitCode || 1, stderr: (raw + '\n' + buf).trim().slice(-2000) });
-      stopTailer(runId);
+    if (!rec || rec.status !== 'running') { stopTailer(runId); return; }
+    const alive = runAlive(runId, rec);                  // checked before reading, so last words aren't missed
+    try { readNew(); } catch (e) {}
+    let nl;
+    while ((nl = buf.indexOf(10)) >= 0) {
+      const line = buf.toString('utf8', 0, nl).trim();
+      buf = buf.subarray(nl + 1);
+      done += nl + 1;
+      let ev = null;
+      if (line) { try { ev = JSON.parse(line); } catch (e) { raw = (raw + '\n' + line).trim().slice(-2000); } }
+      const patch = { offset: done };
+      if (ev && ev.type === 'result') {
+        const retry = retries.get(runId);
+        retries.delete(runId);
+        if (retry && isMissingSession(ev)) {
+          endRun(runId, { status: 'error', offset: done });
+          forward(runId, sessionId, { type: 'session-recovered' });
+          retry();
+          return;
+        }
+        const detail = errorDetail(ev);
+        if (detail) ev.__detail = detail;
+        if (readIndex()[runId].stopped) ev.__stopped = true;
+        patch.result = detail ? 'error' : 'done';
+      }
+      if (ev) forward(runId, sessionId, ev);
+      updateRun(runId, patch);
     }
+    if (alive) return;
+    const last = readIndex()[runId];
+    const status = last.result || 'error';
+    endRun(runId, { status });
+    forward(runId, sessionId, {
+      type: 'turn-closed', status, stopped: !!last.stopped, hadResult: !!last.result,
+      code: last.result ? 0 : last.exitCode || 1, stderr: (raw + '\n' + buf.toString('utf8')).trim().slice(-2000),
+    });
   };
   const timer = setInterval(tick, 400);
   tailers.set(runId, { timer });
@@ -249,11 +280,20 @@ function stopTailer(runId) {
   const t = tailers.get(runId);
   if (t) { clearInterval(t.timer); tailers.delete(runId); }
 }
+function endRun(runId, patch) {
+  updateRun(runId, Object.assign({ ended: Date.now() }, patch));
+  retries.delete(runId);
+  children.delete(runId);
+  stopTailer(runId);
+}
 
 const VALID_EFFORT = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 
+// Start a turn. Returns { ok: true }, or { ok: false, busy: <sessionId> } when
+// another turn holds the slot, so the widget can hand the message back.
 function runClaude(text, sessionId, resume, model, effort, history) {
-  if (currentPid && pidAlive(currentPid)) return; // one turn at a time
+  const busy = activeRun();
+  if (busy) return { ok: false, busy: busy[1].sessionId };
   if (!sessionId) sessionId = crypto.randomUUID();
   ensureRunsDir();
 
@@ -274,7 +314,7 @@ function runClaude(text, sessionId, resume, model, effort, history) {
 
   let out;
   try { out = fs.openSync(logPath, 'a'); }
-  catch (e) { forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) }); return; }
+  catch (e) { forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) }); return { ok: true }; }
 
   let child;
   try {
@@ -291,16 +331,18 @@ function runClaude(text, sessionId, resume, model, effort, history) {
   } catch (e) {
     try { fs.closeSync(out); } catch (_) {}
     forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) });
-    return;
+    return { ok: true };                    // accepted; the failure is reported as an event
   }
   try { fs.closeSync(out); } catch (_) {}   // the child holds its own fd now
 
-  currentRunId = runId; currentPid = child.pid;
+  children.set(runId, child);
   updateRun(runId, { runId, sessionId, pid: child.pid, model: model || '', status: 'running', started: Date.now(), offset: 0, logPath });
 
-  child.on('error', (e) => { forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) }); });
+  child.on('error', (e) => {
+    endRun(runId, { status: 'error' });
+    forward(runId, sessionId, { type: 'bridge-error', error: String(e && e.message || e) });
+  });
   child.on('exit', (code) => {
-    if (currentRunId === runId) { currentPid = null; }
     const rec = readIndex()[runId];
     if (rec && rec.status === 'running') updateRun(runId, { exitCode: code == null ? 1 : code });
     // the tailer flushes any final lines and emits the terminal status/turn-closed
@@ -310,46 +352,49 @@ function runClaude(text, sessionId, resume, model, effort, history) {
   if (resume) retries.set(runId, () => runClaude(buildRecoveryPrompt(text, history), sessionId, false, model, effort));
 
   startTailer(runId, sessionId, logPath, 0);
+  return { ok: true };
 }
 
-ipcMain.on('claude-send', (e, payload) => {
+ipcMain.handle('claude-send', (e, payload) => {
   const p = payload || {};
   const text = typeof p === 'string' ? p : p.text;
-  if (text && String(text).trim()) runClaude(String(text).trim(), p.sessionId, !!p.resume, p.model, p.effort, p.history);
+  if (!text || !String(text).trim()) return { ok: true };
+  return runClaude(String(text).trim(), p.sessionId, !!p.resume, p.model, p.effort, p.history);
 });
-ipcMain.on('claude-stop', () => {
-  retries.delete(currentRunId);
-  if (currentPid) { try { process.kill(currentPid, 'SIGTERM'); } catch (e) {} }
+// Stop the given chat's own run, never another chat's.
+ipcMain.on('claude-stop', (e, sessionId) => {
+  for (const [runId, r] of Object.entries(readIndex())) {
+    if (!r || r.status !== 'running' || !sessionId || r.sessionId !== sessionId) continue;
+    retries.delete(runId);
+    updateRun(runId, { stopped: true });
+    killRun(runId, r);
+  }
 });
 
 // On launch (and whenever the renderer re-injects), reattach to any run that is
 // still in flight or finished while we were away, so the widget can resume
-// reporting. Returns the list of recoverable runs {runId, sessionId, status}.
+// reporting. Returns the runs still in flight: [{ runId, sessionId, status }].
 ipcMain.handle('claude-active-runs', () => {
   ensureRunsDir();
   const ix = readIndex();
-  const out = [];
   const now = Date.now();
-  for (const runId of Object.keys(ix)) {
-    const r = ix[runId];
-    if (!r || !r.logPath) continue;
-    // Garbage-collect old finished runs and their logs (keep ~2 days).
-    if (r.status !== 'running' && r.ended && now - r.ended > 2 * 864e5) {
+  // Garbage-collect old finished runs and their logs (keep ~2 days). Saved before
+  // any tailer starts: tailers update the index themselves.
+  for (const [runId, r] of Object.entries(ix)) {
+    if (r && r.logPath && r.status !== 'running' && r.ended && now - r.ended > 2 * 864e5) {
       try { fs.unlinkSync(r.logPath); } catch (e) {}
       delete ix[runId];
-      continue;
-    }
-    if (r.status === 'running') {
-      const alive = pidAlive(r.pid);
-      // Reattach the tailer: alive runs keep streaming; dead ones get flushed
-      // (and finalized) from their saved offset, so only unseen events replay.
-      startTailer(runId, r.sessionId, r.logPath, r.offset || 0);
-      out.push({ runId, sessionId: r.sessionId, status: alive ? 'running' : 'finishing' });
-      if (currentRunId == null && alive) { currentRunId = runId; currentPid = r.pid; }
     }
   }
   writeIndex(ix);
-  return out;
+  // Reattach: alive runs keep streaming; dead ones are flushed from their saved
+  // offset and closed right here, so only unseen events replay.
+  for (const [runId, r] of Object.entries(ix)) {
+    if (r && r.logPath && r.status === 'running') startTailer(runId, r.sessionId, r.logPath, r.offset);
+  }
+  return Object.entries(readIndex())
+    .filter(([, r]) => r && r.logPath && r.status === 'running')
+    .map(([runId, r]) => ({ runId, sessionId: r.sessionId, status: r.status }));
 });
 
 // Unread badge from the renderer.

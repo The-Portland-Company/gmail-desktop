@@ -9,15 +9,16 @@ ipcRenderer.on('claude-event', (e, ev) => {
   for (const cb of claudeListeners) { try { cb(ev); } catch (_) {} }
 });
 contextBridge.exposeInMainWorld('gmailClaude', {
+  // Resolves to { ok: true }, or { ok: false, busy: <sessionId> } if another run is active.
   send: (text, sessionId, resume, opts) =>
-    ipcRenderer.send('claude-send', {
+    ipcRenderer.invoke('claude-send', {
       text: String(text || ''), sessionId: sessionId || '', resume: !!resume,
       model: (opts && opts.model) || '', effort: (opts && opts.effort) || '',
       history: (opts && opts.history) || [],
     }),
-  stop: () => ipcRenderer.send('claude-stop'),
+  stop: (sessionId) => ipcRenderer.send('claude-stop', String(sessionId || '')),
   onEvent: (cb) => { if (typeof cb === 'function') claudeListeners.add(cb); },
-  // Recovery: ask main for runs still in flight (or finishing) after a quit/crash,
+  // Recovery: ask main for runs still in flight after a quit/crash,
   // so the widget can reattach and resume reporting. Resolves to
   // [{ runId, sessionId, status }].
   activeRuns: () => ipcRenderer.invoke('claude-active-runs'),
